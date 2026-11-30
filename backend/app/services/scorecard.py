@@ -114,9 +114,12 @@ def score_job(db, job_id: uuid.UUID, key: dict[str, Any] | None = None) -> dict[
             str(r.data.get("uses_technology") or "-") for r in included).most_common())
 
     # --- page budget -----------------------------------------------------------------------------------
-    pages = db.execute(select(FetchedPage.final_url, FetchedPage.candidates).where(
+    pages = db.execute(select(FetchedPage.final_url, FetchedPage.candidates, FetchedPage.fetch_mode).where(
         FetchedPage.job_id == job_id)).all()
     out["pages read"] = str(len(pages))
+    if pages:
+        modes = Counter((p.fetch_mode or "http") for p in pages)
+        out["pages by fetch mode"] = ", ".join(f"{m} {c}" for m, c in modes.most_common())
     if included:
         out["pages per included record"] = str(round(len(pages) / len(included), 1))
     contact_pages = sum(any(h in p.final_url.lower() for h in CONTACT_HINTS) for p in pages)
