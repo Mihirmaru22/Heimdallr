@@ -45,8 +45,10 @@ async def test_a_host_that_refuses_the_crawler_user_agent_is_read_with_the_fallb
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler), headers={"User-Agent": ours})
     fetcher = Fetcher(client, resolver=lambda host, port: ["93.184.216.34"])
-    assert (await fetcher.fetch("https://walled.example/a")).status == 200
-    assert (await fetcher.fetch("https://walled.example/b")).status == 200
+    r1 = await fetcher.fetch("https://walled.example/a")
+    r2 = await fetcher.fetch("https://walled.example/b")
+    assert r1.status == 200 and r1.fetch_mode == "browser_ua"
+    assert r2.status == 200 and r2.fetch_mode == "browser_ua"
     assert seen == [ours, browser, browser]  # one refused request for the host, then the fallback directly
     fetcher_mod.FALLBACK_HOSTS.discard("walled.example")
 
@@ -73,3 +75,118 @@ def test_pdf_lines_broken_by_width_are_joined_back_into_sentences():
             "stream-\nline quality.\nNext sentence here.")
     assert pdf_paragraphs(text) == ["Customer Story", "Veeva Systems announced that Kemwell BioPharma has implemented "
                                     "Veeva Vault QMS to streamline quality.", "Next sentence here."]
+
+
+async def test_a_403_to_fallback_ua_uses_keenable_fetch_live(monkeypatch):
+    from pydantic import SecretStr
+
+    from app.config import get_settings
+    from app.crawl import fetcher as fetcher_mod
+
+    host = "akamai-walled.example"
+    fetcher_mod.FALLBACK_HOSTS.discard(host)
+    fetcher_mod.KEENABLE_HOSTS.discard(host)
+    monkeypatch.setattr(get_settings(), "keenable_api_key", SecretStr("k-test-123"))
+    monkeypatch.setattr(get_settings(), "keenable_enabled", True)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.keenable.ai":
+            seen.append(f"keenable:{request.url.params['live']}:{request.headers.get('x-api-key')}")
+            return httpx.Response(200, json={
+                "url": f"https://{host}/case-studies",
+                "title": "Customer Stories",
+                "content": "# Case Studies\n\nRead [SRAM story](https://example.org/sram).",
+            })
+        seen.append(f"direct:{request.headers.get('user-agent')}")
+        return httpx.Response(403, text="Access Denied")
+
+    try:
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            headers={"User-Agent": get_settings().user_agent},
+        )
+        fetcher = Fetcher(client, resolver=lambda _h, _p: ["93.184.216.34"])
+        r1 = await fetcher.fetch(f"https://{host}/case-studies")
+        r2 = await fetcher.fetch(f"https://{host}/customers")
+        assert r1.status == 200 and r1.fetch_mode == "keenable"
+        assert "<h1>Case Studies</h1>" in r1.text and '<a href="https://example.org/sram">SRAM story</a>' in r1.text
+        assert r2.status == 200 and r2.fetch_mode == "keenable"
+        # Page 1 tried crawler UA -> fallback UA -> Keenable; page 2 went straight to Keenable.
+        assert len(seen) == 4
+        assert seen[2] == "keenable:true:k-test-123"
+        assert seen[3] == "keenable:true:k-test-123"
+    finally:
+        fetcher_mod.FALLBACK_HOSTS.discard(host)
+        fetcher_mod.KEENABLE_HOSTS.discard(host)
+
+
+async def test_keenable_fallback_is_skipped_when_use_fallback_false_or_keenable_fails(monkeypatch):
+    from pydantic import SecretStr
+
+    from app.config import get_settings
+    from app.crawl import fetcher as fetcher_mod
+
+    host = "double-blocked.example"
+    fetcher_mod.FALLBACK_HOSTS.discard(host)
+    fetcher_mod.KEENABLE_HOSTS.discard(host)
+    monkeypatch.setattr(get_settings(), "keenable_api_key", SecretStr("k-test-123"))
+    monkeypatch.setattr(get_settings(), "keenable_enabled", True)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.keenable.ai":
+            return httpx.Response(402, json={"error": "quota"})
+        return httpx.Response(403, text="Forbidden")
+
+    try:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        no_fb = Fetcher(client, resolver=lambda _h, _p: ["93.184.216.34"], use_fallback=False)
+        with pytest.raises(FetchError) as exc1:
+            await no_fb.fetch(f"https://{host}/a")
+        assert exc1.value.kind == "http_403"
+
+        with_fb = Fetcher(client, resolver=lambda _h, _p: ["93.184.216.34"])
+        with pytest.raises(FetchError) as exc2:
+            await with_fb.fetch(f"https://{host}/b")
+        assert exc2.value.kind == "http_403"
+        assert host not in fetcher_mod.KEENABLE_HOSTS
+    finally:
+        fetcher_mod.FALLBACK_HOSTS.discard(host)
+        fetcher_mod.KEENABLE_HOSTS.discard(host)
+
+
+async def test_robots_disallow_blocks_keenable_even_after_host_uses_keenable(monkeypatch):
+    from pydantic import SecretStr
+
+    from app.config import get_settings
+    from app.crawl import fetcher as fetcher_mod
+    from app.crawl.robots import RobotsCache, RobotsDecision
+
+    host = "robots-checked.example"
+    fetcher_mod.KEENABLE_HOSTS.add(host)
+    monkeypatch.setattr(get_settings(), "keenable_api_key", SecretStr("k-test-123"))
+    monkeypatch.setattr(get_settings(), "keenable_enabled", True)
+    keenable_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal keenable_called
+        if request.url.host == "api.keenable.ai":
+            keenable_called = True
+        return httpx.Response(200, text="ok")
+
+    class _Robots(RobotsCache):
+        async def check(self, url: str) -> RobotsDecision:
+            if "/private/" in url:
+                return RobotsDecision(False, "disallowed by robots.txt")
+            return RobotsDecision(True, "allowed by robots.txt")
+
+    try:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        fetcher = Fetcher(client, resolver=lambda _h, _p: ["93.184.216.34"])
+        fetcher.robots = _Robots(fetcher, "Heimdallr/0.1")
+        with pytest.raises(FetchError) as exc:
+            await fetcher.fetch(f"https://{host}/private/secret")
+        assert exc.value.kind == "robots"
+        assert not keenable_called
+    finally:
+        fetcher_mod.KEENABLE_HOSTS.discard(host)
