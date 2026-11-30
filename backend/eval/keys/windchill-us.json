@@ -12,7 +12,7 @@
     {"company":"Welbilt","country":"US","evidence_status":"expected","evidence":"Candidate found; PTC proof page was blocked."},
     {"company":"HP","country":"US","evidence_status":"expected","evidence":"Candidate at rank 38, beyond the page cap; title search recovered it."},
     {"company":"Cummins","country":"US","evidence_status":"expected","evidence":"Not discovered among 223 search results."},
-    {"company":"Raytheon","country":"US","evidence_status":"expected","evidence":"Not discovered; the diagnosis says a PTC investor proof page exists."},
+    {"company":"Raytheon","aliases":["RTX"],"country":"US","evidence_status":"expected","evidence":"Not discovered; the diagnosis says a PTC investor proof page exists."},
     {"company":"Lockheed Martin","country":"US","evidence_status":"expected","evidence":"Not discovered among 223 search results."},
     {"company":"Polaris","country":"US","evidence_status":"expected","evidence":"Not discovered; title search of a blocked PTC page recovered it."}
   ],
