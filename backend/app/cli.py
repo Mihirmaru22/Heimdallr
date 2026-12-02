@@ -445,7 +445,7 @@ def _label_model_path():
 def kb_teach(model: str, limit: int, export_sample: int, export_path: str | None, same_as: str | None,
              export_pages: int = 0, import_file: str | None = None, tech_share: float = 0.5,
              uncertain: bool = False, biggest_first: bool = False, countries: str | None = None,
-             export_contacts: int = 0, sizes: str | None = None) -> None:
+             export_contacts: int = 0, sizes: str | None = None, export_profiles: int = 0) -> None:
     import time
     from pathlib import Path
 
@@ -469,6 +469,14 @@ def kb_teach(model: str, limit: int, export_sample: int, export_path: str | None
             path = Path(export_path or "contact_pages.csv")
             print(f"Wrote the contact/careers pages of {teach.export_contacts(conn, path, export_contacts, model):,} "
                   f"sites to {path}.")
+            return
+        if export_profiles:
+            from app.kb import pages
+
+            conn.execute(pages.SCHEMA_SQL)
+            path = Path(export_path or "profile_pages.csv")
+            n = teach.export_profiles(conn, path, export_profiles, model, countries, sizes)
+            print(f"Wrote all pages of {n:,} companies to {path} (not yet read whole by {model}).")
             return
         if export_pages:
             path = Path(export_path or "teach_pages.csv")
@@ -544,7 +552,7 @@ def kb_train(teacher: str) -> None:
         print("\n".join(report.lines()) + "\n")
 
 
-def kb_pages(limit: int, countries: str | None, lanes: int) -> None:
+def kb_pages(limit: int, countries: str | None, lanes: int, sizes: str | None = None) -> None:
     import asyncio
     import time
     from collections import Counter
@@ -560,8 +568,9 @@ def kb_pages(limit: int, countries: str | None, lanes: int) -> None:
     settings = get_settings()
     with psycopg.connect(kb_dsn(), autocommit=True) as conn:
         conn.execute(pages.SCHEMA_SQL)
-        sites = pages.select_sites(conn, limit, countries)
-        print(f"Reading contact and careers pages of {len(sites):,} sites, {lanes} at a time...", flush=True)
+        sites = pages.select_sites(conn, limit, countries, sizes)
+        print(f"Reading contact, careers, about, team and products pages of {len(sites):,} sites, "
+              f"{lanes} at a time...", flush=True)
         done, kinds, misses = 0, Counter(), Counter()
         started = window = time.monotonic()
 
@@ -767,16 +776,20 @@ def main() -> None:
                    help="only companies whose PDL size band starts in this range, e.g. 51-500 (51-200 and 201-500)")
     p.add_argument("--export-contacts", type=int, default=0, metavar="N",
                    help="write the contact/careers pages (kb-pages) of N sites --model has not read yet")
+    p.add_argument("--export-profiles", type=int, default=0, metavar="N",
+                   help="write every page held of N companies (homepage + kb-pages), biggest first, for a full profile")
     p.add_argument("--import", dest="import_file", default=None, metavar="FILE",
                    help="read labels filled into an --export-pages CSV, saved under --model (e.g. claude)")
     p.add_argument("--same-pages-as", default=None, metavar="MODEL",
                    help="label only pages MODEL already labelled, to compare two models on the same pages")
     p = sub.add_parser("kb-train", help="train the homepage classifier on the teacher labels and report its quality")
     p.add_argument("--teacher", default="qwen2.5:7b", help="whose labels to learn from (default qwen2.5:7b)")
-    p = sub.add_parser("kb-pages", help="read each company's contact page, careers page and a few job ads")
+    p = sub.add_parser("kb-pages",
+                       help="read each company's contact, careers, about, team and products pages and job ads")
     p.add_argument("--limit", type=int, default=10000, help="at most this many sites (default 10000)")
     p.add_argument("--country", default=None, help="only companies in these countries, e.g. GB,IN,US")
     p.add_argument("--lanes", type=int, default=128, help="different sites at a time (default 128)")
+    p.add_argument("--sizes", default=None, metavar="LO-HI", help="only companies of this PDL size, e.g. 51-500")
     p = sub.add_parser("kb-classify", help="label homepages with the trained classifier")
     p.add_argument("--limit", type=int, default=None, help="at most this many homepages")
     p.add_argument("--again", action="store_true", help="relabel homepages that already have a label")
@@ -803,11 +816,11 @@ def main() -> None:
     if args.cmd == "kb-teach":
         return kb_teach(args.model, args.limit, args.export_sample, args.out, args.same_pages_as, args.export_pages,
                         args.import_file, args.tech_share, args.uncertain, args.biggest_first, args.country,
-                        args.export_contacts, args.sizes)
+                        args.export_contacts, args.sizes, args.export_profiles)
     if args.cmd == "kb-train":
         return kb_train(args.teacher)
     if args.cmd == "kb-pages":
-        return kb_pages(args.limit, args.country, args.lanes)
+        return kb_pages(args.limit, args.country, args.lanes, args.sizes)
     if args.cmd == "kb-classify":
         return kb_classify(args.limit, args.again, args.export_sample, args.out, args.teacher)
     if args.cmd == "kb-load-companies-house":

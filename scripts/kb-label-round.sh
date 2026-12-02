@@ -10,6 +10,9 @@
 #                  SIZES (e.g. 51-500) limits both to companies of that size
 #   pages N   : read the contact page, careers page and job ads of the N biggest GB/IN/US sites not yet read
 #                  (in tmux 'pages', log ~/pages.log), then export them to ~/contact_pages.csv
+#   profiles N [SIZES]: read the about/team/products/contact/careers pages of the N biggest GB/IN/US sites not
+#                  yet read (SIZES e.g. 51-500), in tmux 'profiles' (log ~/profiles.log), then export every page
+#                  of those companies together to ~/profile_pages.csv, for the full profile
 #   train FILE...: import Claude's label files, train the classifier, label every homepage,
 #                  and write a 200-page sample to ~/label_sample.csv for checking
 set -euo pipefail
@@ -43,6 +46,12 @@ psycopg.connect(kb_dsn()).execute('SELECT count(*) FROM kb.company_label WHERE r
       uv run python -m app.cli kb-teach --model claude --export-contacts ${2:-10000} --out $HOME/contact_pages.csv \
       >> $HOME/pages.log 2>&1"
     echo "Reading contact/careers pages in tmux session 'pages' (log ~/pages.log); ~/contact_pages.csv when done." ;;
+  profiles)
+    tmux new -d -s profiles "cd $HOME/Heimdallr-kb/backend && export PATH=$HOME/.local/bin:\$PATH && \
+      uv run python -m app.cli kb-pages --limit ${2:-3000} --country GB,IN,US ${3:+--sizes $3} > $HOME/profiles.log 2>&1 && \
+      uv run python -m app.cli kb-teach --model claude --export-profiles ${2:-3000} --country GB,IN,US ${3:+--sizes $3} \
+      --out $HOME/profile_pages.csv >> $HOME/profiles.log 2>&1"
+    echo "Reading about/team/products/contact/careers pages in tmux session 'profiles' (log ~/profiles.log); ~/profile_pages.csv when done." ;;
   contacts)
     cli kb-teach --model claude --export-contacts "${2:-10000}" --out ~/contact_pages.csv ;;
   train)
@@ -51,5 +60,5 @@ psycopg.connect(kb_dsn()).execute('SELECT count(*) FROM kb.company_label WHERE r
     cli kb-train --teacher claude
     cli kb-classify --again
     cli kb-classify --export-sample 200 --out ~/label_sample.csv ;;
-  *) echo "usage: $0 brahman N [FETCH] [SIZES] | pages N | contacts N | batch N [COUNTRIES] | export N | doubt N | train FILE..."; exit 1 ;;
+  *) echo "usage: $0 brahman N [FETCH] [SIZES] | profiles N [SIZES] | pages N | contacts N | batch N [COUNTRIES] | export N | doubt N | train FILE..."; exit 1 ;;
 esac

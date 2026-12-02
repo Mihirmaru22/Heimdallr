@@ -189,3 +189,39 @@ def test_contact_page_details_merge_with_homepage_labels_in_either_order(conn, t
     row = conn.execute("SELECT address, phone, tools, micro_sector FROM kb.company_label "
                        "WHERE domain = 'a.co'").fetchone()
     assert row == ("1 High St, London", "+44 20 1234", "Salesforce; AWS", "crm and sales tech")
+
+
+def test_all_pages_of_a_company_export_together_and_the_full_profile_comes_back(conn, tmp_path):
+    from app.kb import pages
+
+    conn.execute(pages.SCHEMA_SQL)
+    for d, size in (("mid.co", "201-500"), ("big.co", "10001+"), ("small.co", "51-200"), ("untried.co", "51-200")):
+        _homepage(conn, d, f"{d} sells payroll software to employers")
+        conn.execute("INSERT INTO kb.pdl_company VALUES (%s, %s, 'computer software', 'Technology', %s, 'GB')",
+                     (d, d, size))
+    pages.save(conn, "mid.co", [pages.CompanyPage("mid.co", "about", "https://mid.co/about", "About",
+                                                  "Founded 2004, 150 staff, offices in London and Pune"),
+                                pages.CompanyPage("mid.co", "team", "https://mid.co/team", "Team", "Jane Doe CEO")], "")
+    pages.save(conn, "big.co", [], "no_contact_or_careers_link")
+    pages.save(conn, "small.co", [], "home_unreadable")
+    out = tmp_path / "profiles.csv"
+    assert teach.export_profiles(conn, out, 10, "claude", "GB", "51-500") == 2  # big.co too big, untried.co untried
+    rows = list(csv.DictReader(out.open(encoding="utf-8")))
+    assert [r["domain"] for r in rows] == ["mid.co", "small.co"]
+    assert "150 staff" in rows[0]["about"] and "Jane Doe" in rows[0]["team"] and rows[1]["about"] == ""
+    labels = tmp_path / "full.csv"
+    with labels.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["domain", "real_page", "tech_company", "micro_sector", "offering", "reason", "sector", "niche",
+                    "offers", "address", "people", "audience", *classify.RICH_FIELDS, "phone", "email", "tools"])
+        w.writerow(["mid.co", "true", "true", "hr tech", "product", "payroll software", "Technology",
+                    "payroll software", "payroll app", "-", "Jane Doe (CEO)", "b2b", "Payroll software for employers",
+                    "retail; healthcare", "Tesco; NHS", "Xero", "London, GB; Pune, IN", "ISO 27001",
+                    "subscription", "150", "-", "info@mid.co", "-"])
+    teach.import_labels(conn, labels, "claude")
+    assert teach.export_profiles(conn, out, 10, "claude", "GB", "51-500") == 1  # mid.co read whole
+    assert classify.apply_teacher(conn, "claude") == 1
+    row = conn.execute("SELECT description, clients, locations, certifications, staff, email, people "
+                       "FROM kb.company_label WHERE domain = 'mid.co'").fetchone()
+    assert row == ("Payroll software for employers", "Tesco; NHS", "London, GB; Pune, IN", "ISO 27001", "150",
+                   "info@mid.co", "Jane Doe (CEO)")

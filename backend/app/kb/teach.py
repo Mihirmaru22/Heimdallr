@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from app.kb.classify import MICRO_SECTORS
+from app.kb.classify import MICRO_SECTORS, RICH_FIELDS
 
 OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5:7b"
@@ -234,7 +234,7 @@ ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS phone text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS tools text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS pages_read timestamptz;
-"""
+""" + "".join(f"ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS {f} text;\n" for f in RICH_FIELDS)  # noqa: S608
 
 # The profile a teacher can add beyond the four labels (Claude does, when it labels companies directly):
 # sector (one of SECTORS, the same 20 our PDL industry mapping uses), niche (what kind of company, in a
@@ -250,6 +250,8 @@ AUDIENCES = frozenset({"b2b", "b2c", "b2g", "mixed"})
 # and tools: software and services the company's job ads say it works with (technographics).
 PAGE_FIELDS = ("address", "phone", "email", "people", "tools")
 ALL_FIELDS = PROFILE_FIELDS + ("phone", "email", "tools")
+# Everything a teacher can fill when it reads all of a company's pages at once (export_profiles).
+FULL_FIELDS = ALL_FIELDS + RICH_FIELDS
 
 
 def _sectors() -> frozenset[str]:
@@ -264,7 +266,7 @@ SECTORS = _sectors()
 
 
 def _clean(profile: dict[str, str], fields: tuple[str, ...]) -> dict[str, str | None]:
-    clean = {k: (profile.get(k) or "").strip()[:300] for k in fields}
+    clean = {k: (profile.get(k) or "").strip()[:500] for k in fields}
     clean = {k: (None if v in ("", "-", "none") else v) for k, v in clean.items()}
     if "sector" in clean and clean["sector"] not in SECTORS:
         clean["sector"] = None
@@ -340,6 +342,57 @@ def export_contacts(conn, path, limit: int, model: str) -> int:
             w.writerow([d, " | ".join(k.get("contact", [])), " | ".join(k.get("careers", [])),
                         " | ".join(k.get("job", []))])
     return min(limit, len(order))
+
+
+PROFILE_PAGE_CHARS = {"about": 1500, "offers": 1500, "team": 1200, "contact": 800, "careers": 600, "job": 500}
+
+
+def export_profiles(conn, path, limit: int, model: str, countries: str | None = None,
+                    sizes: str | None = None) -> int:
+    """Every page we hold of a company in one row (homepage, then about, products/services, team,
+    contact, careers and job ads from app.kb.pages), for a teacher that writes the full profile
+    (FULL_FIELDS) from all of them at once. Sites whose pages have been tried (kb.company_page_run)
+    and that this teacher has not read whole yet (pages_read), biggest companies first."""
+    import csv
+
+    from app.kb.homepages import parse_sizes
+
+    wanted = [c.strip().upper() for c in (countries or "").split(",") if c.strip()]
+    rows = conn.execute(
+        """SELECT h.domain, h.url, h.title, h.description, h.text, p.name, p.industry, p.size, p.iso2
+           FROM kb.homepage h
+           JOIN kb.company_page_run r ON r.domain = h.domain
+           JOIN LATERAL (SELECT name, industry, size, iso2 FROM kb.pdl_company c WHERE c.domain = h.domain
+                         AND (cardinality(%s::text[]) = 0 OR c.iso2 = ANY(%s))
+                         ORDER BY c.sector IS NULL LIMIT 1) p ON true
+           WHERE h.found
+             AND NOT EXISTS (SELECT 1 FROM kb.teach_label t WHERE t.domain = h.domain AND t.model = %s
+                             AND t.pages_read IS NOT NULL)""", (wanted, wanted, model)).fetchall()
+    band = parse_sizes(sizes)
+    rows = [r for r in rows if page_for_model(r[2], r[3], r[4])
+            and (not band or band[0] <= size_rank(r[7]) <= band[1])]
+    rows.sort(key=lambda r: (-size_rank(r[7]), r[0]))
+    rows = rows[:limit]
+    pages: dict[str, dict[str, list[str]]] = {}
+    for domain, kind, url, title, text in conn.execute(
+            "SELECT domain, kind, url, title, text FROM kb.company_page WHERE domain = ANY(%s) ORDER BY domain, url",
+            ([r[0] for r in rows],)).fetchall():
+        cap = PROFILE_PAGE_CHARS.get(kind, 500)
+        pages.setdefault(domain, {}).setdefault(kind, []).append(
+            " ".join(f"{url} {title or ''} {text or ''}".split())[:cap])
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["domain", "name", "linkedin_industry", "size", "country", "url", "page", "tail",
+                    "about", "offers", "team", "contact", "careers", "jobs"])
+        for domain, url, title, description, text, name, industry, size, iso2 in rows:
+            flat = " ".join((text or "").split())
+            tail = flat[-TAIL_CHARS:] if len(flat) > PAGE_CHARS + TAIL_CHARS else flat[PAGE_CHARS:]
+            k = pages.get(domain, {})
+            w.writerow([domain, name or "", industry or "", size or "", iso2 or "", url or "",
+                        page_for_model(title, description, text), tail,
+                        *(" | ".join(k.get(kind, [])) for kind in ("about", "offers", "team", "contact", "careers",
+                                                                     "job"))])
+    return len(rows)
 
 
 def save(conn, domain: str, label: TeachLabel | None, model: str, seconds: float, error: str | None) -> None:
@@ -488,7 +541,8 @@ def import_labels(conn, path, model: str) -> Summary:
             except (ValueError, KeyError) as exc:
                 error = f"{type(exc).__name__}: {str(exc)[:120]}"
             save(conn, domain, label, model, 0.0, error)
-            if label and any(row.get(k) for k in PROFILE_FIELDS):
-                save_profile(conn, domain, model, row)
+            if label and any(row.get(k) for k in FULL_FIELDS):
+                rich = any(row.get(k) for k in RICH_FIELDS + ("phone", "email", "tools"))
+                _merge(conn, domain, model, _clean(row, FULL_FIELDS), ", pages_read = now()" if rich else "")
             summary.add(label, 0.0, error.split(":")[0] if error else None)
     return summary

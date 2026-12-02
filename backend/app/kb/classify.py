@@ -204,6 +204,12 @@ class Summary:
         return "\n".join(lines)
 
 
+# The richer profile a teacher writes when it reads several pages of a company (homepage, about, team,
+# products/services, contact, careers): what it does in one line, the industries it serves, customers and
+# partners it names, where it has offices, certifications it holds, how it charges, and the staff count the
+# site itself states. Text, as the site words it; kept in kb.teach_label and carried to kb.company_label.
+RICH_FIELDS = ("description", "serves", "clients", "partners", "locations", "certifications", "pricing", "staff")
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kb.company_label (
     domain text PRIMARY KEY,
@@ -229,6 +235,14 @@ ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS people text;  -- personal 
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS phone text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS tools text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS description text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS serves text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS clients text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS partners text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS locations text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS certifications text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS pricing text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS staff text;
 """
 
 
@@ -256,18 +270,21 @@ def apply_teacher(conn, teacher: str) -> int:
     every classifier pass, which would otherwise overwrite them."""
     if conn.execute("SELECT to_regclass('kb.teach_label')").fetchone()[0] is None:
         return 0
+    for f in RICH_FIELDS:  # a teach_label made before the richer profile lacks these columns
+        conn.execute(f"ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS {f} text")
     cur = conn.execute(
         """INSERT INTO kb.company_label (domain, real_page, real_score, tech_company, tech_score, micro_sector,
                                          micro_score, micro_top3, offering, offering_score, model, source_url,
                                          sector, niche, offers, address, people, phone, email, tools, audience,
-                                         labelled_at)
+                                         {rich}, labelled_at)
            SELECT t.domain, t.real_page, 1.0, CASE WHEN t.real_page THEN t.tech_company END,
                   CASE WHEN t.tech_company THEN 1.0 ELSE 0.0 END, t.micro_sector,
                   CASE WHEN t.micro_sector IS NULL THEN 0.0 ELSE 1.0 END,
                   CASE WHEN t.micro_sector IS NULL THEN '[]'::jsonb
                        ELSE jsonb_build_array(jsonb_build_array(t.micro_sector, 1.0)) END,
                   CASE WHEN t.real_page THEN t.offering END, 1.0, 'teacher:' || t.model, h.url,
-                  t.sector, t.niche, t.offers, t.address, t.people, t.phone, t.email, t.tools, t.audience, now()
+                  t.sector, t.niche, t.offers, t.address, t.people, t.phone, t.email, t.tools, t.audience,
+                  {t_rich}, now()
            FROM kb.teach_label t JOIN kb.homepage h ON h.domain = t.domain AND h.found
            WHERE t.model = %s AND t.error IS NULL AND t.real_page IS NOT NULL
            ON CONFLICT (domain) DO UPDATE SET real_page = EXCLUDED.real_page, real_score = EXCLUDED.real_score,
@@ -278,7 +295,9 @@ def apply_teacher(conn, teacher: str) -> int:
                source_url = EXCLUDED.source_url, sector = EXCLUDED.sector, niche = EXCLUDED.niche,
                offers = EXCLUDED.offers, address = EXCLUDED.address, people = EXCLUDED.people,
                phone = EXCLUDED.phone, email = EXCLUDED.email, tools = EXCLUDED.tools, audience = EXCLUDED.audience,
-               labelled_at = now()""",
+               {set_rich}, labelled_at = now()""".format(  # noqa: S608 - field names are fixed constants
+            rich=", ".join(RICH_FIELDS), t_rich=", ".join(f"t.{f}" for f in RICH_FIELDS),
+            set_rich=", ".join(f"{f} = EXCLUDED.{f}" for f in RICH_FIELDS)),
         (teacher,),
     )
     return cur.rowcount
