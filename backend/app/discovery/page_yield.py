@@ -19,7 +19,7 @@ from app.config import get_settings
 
 SEED = Path(__file__).with_name("page_yield_seed.json")
 KINDS = {
-    "story": r"case[-_ ]?stud|customer|success|stories|story|testimonial|reference|client",
+    "story": r"case[-_ ]?stud|customer|\bsuccess\b|stories|story|testimonial|reference|client",
     "jobs": r"\bjobs?\b|career|vacanc|hiring|stellenangebot",
     "news": r"/20\d\d/|\bnews\b|newsroom|press|release|announce",
     "article": r"\bblog\b|insight|article|resource|guide|learn|knowledge|webinar|event|podcast|whitepaper|ebook",
@@ -29,14 +29,17 @@ NON_STORY_HOSTS = ("docs.", "mylearn.", "learn.", "academy.", "training.", "supp
                    "forum.", "forums.", "developer.", "developers.")
 NON_STORY_PATH = re.compile(r"/(?:course|courses|learning[-_ ]path|training|certification|tutorial|tutorials|docs|"
                             r"documentation|online[-_ ]help)/", re.I)
+OFFER_PATH = re.compile(r"/(?:products?|services?|pricing|features?)/", re.I)
 
 
 def page_kind(url: str, title: str = "") -> str:
-    """The kind of page, from the main site's path and its search title; learning and documentation subdomains or
-    paths never count as customer stories."""
+    """The kind of page, from the main site's path and its search title; product/service/learning paths and
+    subdomains never count as customer stories."""
     parts = urlsplit(url)
     host = parts.netloc.lower().removeprefix("www.")
     path = parts.path.lstrip("/")
+    if OFFER_PATH.search(f"/{path}"):
+        return "offer"
     non_story = host.startswith(NON_STORY_HOSTS) or bool(NON_STORY_PATH.search(f"/{path}"))
     text = f"/{path.lower()} {title.lower()}".replace("-", " ").replace("_", " ")
     kinds = ((kind, pattern) for kind, pattern in KINDS.items() if not (non_story and kind == "story"))

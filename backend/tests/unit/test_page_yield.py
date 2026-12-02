@@ -31,6 +31,9 @@ def test_learning_and_docs_subdomains_or_paths_with_story_never_count_as_custome
     assert page_kind("https://mylearn.oracle.com/ou/story/netsuite-overview") != "story"
     assert page_kind("https://docs.oracle.com/en/cloud/saas/netsuite/story/help") != "story"
     assert page_kind("https://www.ptc.com/en/training/course/windchill-customer-story") != "story"
+    assert page_kind("https://www.netsuite.co.uk/portal/uk/products/crm.shtml",
+                     "Customer Relationship Management") == "offer"
+    assert page_kind("https://www.netsuite.co.uk/portal/uk/products/suitesuccess/starter-edition.shtml") == "offer"
     assert page_kind("https://www.ptc.com/en/case-studies/hp-minimizes-complexity") == "story"
 
 

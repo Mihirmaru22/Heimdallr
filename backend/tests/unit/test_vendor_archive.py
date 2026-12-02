@@ -149,7 +149,22 @@ def test_maker_hosts_skips_docs_and_learning_subdomains_and_site_pages_queries_c
     p.meta[other] = ("", "")
     assert sorted([other, found[0]], key=lambda u: p.rank(u, WINDCHILL, ["US"])) == [found[0], other]
 
-    # Searched article/guide pages do not starve product-site stories or newsroom releases.
+    # Searched article/guide pages do not starve product-site stories or newsroom releases,
+    # and product pages never slip into site_pages even when search titles contain "customer".
     guide = "https://www.netsuite.com/portal/resource/articles/erp-guide.shtml"
     uk_news = "https://www.netsuite.co.uk/portal/uk/company/newsroom/oliver-bonas.shtml"
-    assert choose([guide, uk_news], product_for("Oracle NetSuite"), searched=[guide]) == [uk_news, guide]
+    uk_bloom = "https://www.netsuite.co.uk/portal/uk/company/newsroom/bloom-wild-turns-to-netsuite.shtml"
+    us_story = "https://www.netsuite.co.uk/portal/uk/customer-testimonials/reddit-inc-software.shtml"
+    crm = "https://www.netsuite.co.uk/portal/uk/products/crm.shtml"
+    assert choose([guide, us_story, uk_news, uk_bloom], product_for("Oracle NetSuite"), searched=[guide]) == [
+        uk_bloom, us_story, uk_news, guide,
+    ]
+    hub2 = FakeHub([
+        Hit(crm, "Customer Relationship Management | NetSuite", "", "fake"),
+        Hit(uk_news, "Oliver Bonas | NetSuite", "", "fake"),
+    ])
+    p2 = VendorArchiveProvider()
+    p2.hub, p2.place = hub2, "United Kingdom"
+    found2 = asyncio.run(p2.site_pages("www.netsuite.co.uk", product_for("Oracle NetSuite")))
+    assert found2 == [uk_news]
+    assert 'site:www.netsuite.co.uk "NetSuite" "United Kingdom"' in hub2.queries
