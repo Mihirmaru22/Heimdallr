@@ -13,7 +13,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from app.models import CrawlJob, CrawlJobEvent, DiscoveredUrl, Evidence, ExtractionSchema, JobCompany
+from app.models import CrawlJob, CrawlJobEvent, DiscoveredUrl, Evidence, ExtractionSchema, FetchedPage, JobCompany
 
 PLAN_KEYS = ("providers", "technology", "technology_aliases", "industry", "keywords", "countries", "region",
              "max_results", "evidence_years")
@@ -73,6 +73,9 @@ def run_diagnostics(db, job_id: uuid.UUID) -> list[tuple[str, str, str]]:
     rows += [("Pages", f"status {s}", str(n)) for s, n in Counter(s for _h, _m, s, _r in urls).most_common()]
     reasons = Counter(_reason(r) for _h, _m, s, r in urls if r and s != "fetched")
     rows += [("Why not read", reason, str(n)) for reason, n in reasons.most_common(15)]
+    fetch_modes = db.execute(select(FetchedPage.fetch_mode, func.count()).where(FetchedPage.job_id == job_id)
+                             .group_by(FetchedPage.fetch_mode)).all()
+    rows += [("Pages", f"fetch mode {m}", str(n)) for m, n in sorted(fetch_modes, key=lambda r: -r[1])]
     per_site: dict[str, Counter] = {}
     for host, _m, status, _r in urls:
         per_site.setdefault(host, Counter())[status] += 1

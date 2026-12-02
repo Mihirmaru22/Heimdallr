@@ -183,6 +183,8 @@ class CrawlRunner:
         # Pages a discovery source reads for proof may be PDFs (case studies often are); crawled pages stay HTML.
         self.doc_fetcher = Fetcher(self.client, self.politeness, resolver, allowed_types=DOCUMENT_TYPES)
         self.robots = RobotsCache(self.fetcher, self.settings.user_agent, self.settings.respect_robots)
+        self.fetcher.robots = self.robots
+        self.doc_fetcher.robots = self.robots
         self.allowed_sites: set[str] = set()
         self.denied: set[str] = set()
         self.sitemaps_done: set[str] = set()
@@ -474,6 +476,9 @@ class CrawlRunner:
                 self.fetch_failures[url] = "robots"
                 return None
             result = await self.doc_fetcher.fetch(url)
+            if result.fetch_mode != "http":
+                via = "browser UA" if result.fetch_mode == "browser_ua" else "Keenable fetch.live"
+                self.note("read", f"Read {result.final_url} via {via}", result.final_url, fetch_mode=result.fetch_mode)
             return result, parse_page(normalize_url(result.final_url) or url, result.html())
         except FetchError as exc:
             self.fetch_failures[url] = exc.kind
@@ -790,7 +795,8 @@ class CrawlRunner:
         with session_scope(self.org_id) as db:
             db.add(FetchedPage(org_id=self.org_id, job_id=self.job_id, url_id=url_id, final_url=final,
                                http_status=result.status, content_type=result.content_type[:128],
-                               bytes=len(result.body), content_hash=result.sha256, title=doc.title[:1000],
+                               bytes=len(result.body), content_hash=result.sha256,
+                               fetch_mode=result.fetch_mode[:16], title=doc.title[:1000],
                                text_excerpt=doc.text[:2000], candidates=candidates))
             if hint is not None:
                 db.execute(update(DiscoveredUrl).where(DiscoveredUrl.id == url_id).values(
@@ -826,6 +832,8 @@ class CrawlRunner:
                           else "skipped", f"Could not read {url}: {exc}", url)
                 if exc.kind == "blocked":
                     self._finish(row.id, UrlStatus.blocked_policy, str(exc))
+                elif exc.kind == "robots":
+                    self._finish(row.id, UrlStatus.blocked_robots, str(exc))
                 elif exc.kind in ("content_type", "too_large"):
                     self._finish(row.id, UrlStatus.skipped, str(exc))
                 elif exc.kind in ("http_404", "http_410"):
@@ -838,6 +846,9 @@ class CrawlRunner:
                                  f"{exc.kind}: {exc}")
                 return
         final = normalize_url(result.final_url) or url
+        if result.fetch_mode != "http":
+            via = "browser UA" if result.fetch_mode == "browser_ua" else "Keenable fetch.live"
+            self.note("read", f"Read {final} via {via}", final, depth=row.depth, fetch_mode=result.fetch_mode)
         moved_to = registered_domain(final)
         if moved_to not in self.allowed_sites:
             if row.depth != 0:
