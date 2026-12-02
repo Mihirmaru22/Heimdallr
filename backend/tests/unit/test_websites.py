@@ -37,3 +37,14 @@ def test_name_checks():
     assert not domain_fits("bloomberg.com", "CommScope Holding Company, Inc.")
     assert names_company("Welcome to CommScope", "CommScope Holding Company, Inc.")
     assert not names_company("Welcome to Vistance", "CommScope Holding Company, Inc.")
+
+
+async def test_two_letter_acronym_company_matches_exact_domain_and_uppercase_token():
+    assert domain_fits("hp.com", "HP")
+    assert not domain_fits("hp.com", "Acme")
+    assert not domain_fits("ab.com", "Acme Corp")
+    assert names_company("Laptops & Printers | HP Official Site", "HP")
+    assert not names_company("Welcome to php tutorial", "HP")
+    urls = ["https://www.hp.com/"] * 5
+    site, how = await finder(urls, {"https://www.hp.com/": "HP | Official Site"}).find("HP")
+    assert site == "https://www.hp.com/" and "homepage names it" in how
