@@ -167,6 +167,7 @@ class CrawlRunner:
         self.done_sites: set[str] = set()
         self.told_unchecked = False
         self.facts: list[dict[str, Any]] = []  # what checks established about companies, saved with each page
+        self.evidence_sources: dict[tuple[str, str], str] = {}  # (company_cf, url) -> provider name
         self.country_checks: dict[str, int] = {}  # "only these countries": sites per outcome (IN_COUNTRY...)
         self.settings = get_settings()
         self.resolver = resolver
@@ -377,13 +378,19 @@ class CrawlRunner:
 
         d = self.spec.discovery
         named = [r for group in per_provider for r in group if r.hint.get("company_name") and r.method != "seed"]
+        def source_for(e: Evidence) -> str:
+            company = (e.company or "").casefold()
+            return (self.evidence_sources.get((company, e.url or ""))
+                    or self.evidence_sources.get((company, ""))
+                    or ("news" if e.source_type == "News article" else "case_studies"))
+
         with session_scope(self.org_id) as db:
             homeless = db.execute(select(Evidence).where(
                 Evidence.job_id == self.job_id, Evidence.kept.is_(True), Evidence.website == "",
                 Evidence.verdict.in_(("Confirmed", "Likely")))).scalars().all()
             homeless = [{"company": e.company, "verdict": e.verdict, "quote": e.quote, "url": e.url,
                          "date": e.evidence_date, "type": e.source_type, "strength": e.strength,
-                         "source": e.source or "case_studies"} for e in homeless]
+                         "source": source_for(e)} for e in homeless]
             country_facts = db.execute(select(CompanyFact.company, CompanyFact.value).where(
                 CompanyFact.job_id == self.job_id, CompanyFact.kind == "country")).all()
         if not (named and d.countries) and not homeless:
@@ -566,6 +573,11 @@ class CrawlRunner:
         """Every piece of proof a source looked at, kept or rejected, for the Evidence and Rejected sheets."""
         if not evidence:
             return
+        for e in evidence:
+            if e.get("kept") and e.get("company"):
+                company = str(e["company"]).casefold()
+                self.evidence_sources[(company, str(e.get("url") or ""))] = source
+                self.evidence_sources.setdefault((company, ""), source)
         cols = {c.name: getattr(c.type, "length", None) for c in Evidence.__table__.columns
                 if c.name not in ("id", "org_id", "job_id", "created_at")}
 
