@@ -190,3 +190,11 @@ async def test_robots_disallow_blocks_keenable_even_after_host_uses_keenable(mon
         assert not keenable_called
     finally:
         fetcher_mod.KEENABLE_HOSTS.discard(host)
+
+
+def test_a_heading_in_spaced_capitals_is_joined_and_kept_apart_from_the_next_words():
+    from app.crawl.fetcher import pdf_paragraphs
+
+    text = "T O P L I N E SRAM\nSRAM, a maker of bicycle parts, selected PTC Windchill to\nmanage its product data."
+    assert pdf_paragraphs(text) == ["TOPLINE", "SRAM", "SRAM, a maker of bicycle parts, selected PTC Windchill to "
+                                    "manage its product data."]
