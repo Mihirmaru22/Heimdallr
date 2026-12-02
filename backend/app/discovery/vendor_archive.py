@@ -99,8 +99,7 @@ def archive_tier(url: str, product: Product, title: str = "",
                  country_hit_keys: set[str] | frozenset[str] = frozenset()) -> tuple[int, int]:
     """Ranking tier within vendor_archive:
     0: country-searched hits, slug product matches, or multi-product site-search story/news hits
-    1: customer stories on a product-specific site
-    2: newsroom/releases on a product-specific site
+    1: product-site customer stories (sub=0) and newsroom/releases (sub=1), alternated per site
     3: other pages (articles/guides) found by site search
     4: other-product case studies (last)."""
     kind = page_kind(url, title)
@@ -121,7 +120,7 @@ def archive_tier(url: str, product: Product, title: str = "",
     if story and prod_site:
         return (1, 0)
     if release(url, product):
-        return (2, 0)
+        return (1, 1)
     if searched:
         return (3, 0)
     return (4, 0)
@@ -131,8 +130,9 @@ def choose(urls: list[str], product: Product, limit: int = MAX_CANDIDATES,
            searched: list[str] | tuple[str, ...] = (),
            titles: dict[str, str] | None = None,
            country_hits: set[str] | frozenset[str] = frozenset()) -> list[str]:
-    """Pages worth reading, best first: country/slug/title product matches, customer stories on product sites,
-    product-site newsroom releases, searched articles, then other-product case studies last."""
+    """Pages worth reading, best first: country/slug/title product matches, then alternating product-site
+    stories and newsroom releases per site (so one large pile cannot starve the other), then searched
+    articles, then other-product case studies last."""
     best: dict[str, str] = {}
     hit = {page_key(u) for u in searched}
     country_keys = {page_key(u) for u in country_hits}
@@ -147,13 +147,20 @@ def choose(urls: list[str], product: Product, limit: int = MAX_CANDIDATES,
         if key not in best or len(url) < len(best[key]):
             best[key] = url
     order = {u: i for i, u in enumerate(best.values())}
-
-    def rank(u: str) -> tuple:
+    slots: dict[tuple[str, int], int] = {}
+    ranks: dict[str, tuple] = {}
+    for u in best.values():
         title = (titles or {}).get(u) or key_titles.get(page_key(u), "")
         tier, sub = archive_tier(u, product, title=title, hit=hit, country_hit_keys=country_keys)
-        return (tier, sub, order[u])
+        if tier == 1:
+            site = registered_domain(u) or ""
+            slot = slots.get((site, sub), 0)
+            slots[(site, sub)] = slot + 1
+            ranks[u] = (1, slot, sub, order[u])
+        else:
+            ranks[u] = (tier, 0, sub, order[u])
 
-    return sorted(best.values(), key=rank)[:limit]
+    return sorted(best.values(), key=ranks.__getitem__)[:limit]
 
 
 class VendorArchiveProvider(CaseStudiesProvider):
@@ -275,7 +282,7 @@ class VendorArchiveProvider(CaseStudiesProvider):
         country_hit = page_key(url) in country_keys or bool(
             countries and (countries_named(f"{title} {snippet}") & set(countries))
         )
-        return (tier, -int(country_hit), sub, self.order.get(url, len(self.order)))
+        return (tier, -int(country_hit), 0 if tier == 1 else sub, self.order.get(url, len(self.order)))
 
     async def search(self, client: httpx.AsyncClient, product: Product) -> list[str]:
         """Candidate pages: the maker's stories and product releases from its sitemaps (no search for pages)."""

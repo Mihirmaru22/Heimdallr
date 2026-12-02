@@ -149,15 +149,17 @@ def test_maker_hosts_skips_docs_and_learning_subdomains_and_site_pages_queries_c
     p.meta[other] = ("", "")
     assert sorted([other, found[0]], key=lambda u: p.rank(u, WINDCHILL, ["US"])) == [found[0], other]
 
-    # Searched article/guide pages do not starve product-site stories or newsroom releases,
-    # and product pages never slip into site_pages even when search titles contain "customer".
-    guide = "https://www.netsuite.com/portal/resource/articles/erp-guide.shtml"
+    # Product-site customer stories and newsroom releases alternate 1:1 per site so neither pile starves the other.
     uk_news = "https://www.netsuite.co.uk/portal/uk/company/newsroom/oliver-bonas.shtml"
+    uk_news2 = "https://www.netsuite.co.uk/portal/uk/company/newsroom/petshop.shtml"
     uk_bloom = "https://www.netsuite.co.uk/portal/uk/company/newsroom/bloom-wild-turns-to-netsuite.shtml"
     us_story = "https://www.netsuite.co.uk/portal/uk/customer-testimonials/reddit-inc-software.shtml"
+    us_story2 = "https://www.netsuite.co.uk/portal/uk/customer-testimonials/crumbl-cookies-food.shtml"
+    guide = "https://www.netsuite.com/portal/resource/articles/erp-guide.shtml"
     crm = "https://www.netsuite.co.uk/portal/uk/products/crm.shtml"
-    assert choose([guide, us_story, uk_news, uk_bloom], product_for("Oracle NetSuite"), searched=[guide]) == [
-        uk_bloom, us_story, uk_news, guide,
+    assert choose([guide, us_story, us_story2, uk_news, uk_news2, uk_bloom],
+                  product_for("Oracle NetSuite"), searched=[guide]) == [
+        uk_bloom, us_story, uk_news, us_story2, uk_news2, guide,
     ]
     hub2 = FakeHub([
         Hit(crm, "Customer Relationship Management | NetSuite", "", "fake"),
