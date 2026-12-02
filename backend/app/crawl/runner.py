@@ -308,6 +308,8 @@ class CrawlRunner:
                     readers_left -= 1
                 if hasattr(provider, "resolver"):
                     provider.resolver = self.entity_resolver
+                if hasattr(provider, "defer_lookup"):
+                    provider.defer_lookup = True
                 try:
                     results = await self._discover_or_cancel(provider)
                     per_provider.append(results)
@@ -367,8 +369,11 @@ class CrawlRunner:
         """Match every company a source named to a registered entity, once, before anything is crawled: the
         registry's country becomes the company's country fact (and the crawl's), and its official website gives
         a company with proof but no website found one. Returns the companies that gained a website this way."""
+        from app.discovery.case_studies import WEBSITE_LOOKUP_CONCURRENCY
         from app.discovery.entities import resolution_facts
-        from app.discovery.providers import DiscoveryResult
+        from app.discovery.providers import COUNTRY_QIDS, DiscoveryResult
+        from app.discovery.websites import UNVERIFIED, WebsiteFinder
+        from app.search import SearchHub, search_configured
 
         d = self.spec.discovery
         named = [r for group in per_provider for r in group if r.hint.get("company_name") and r.method != "seed"]
@@ -377,7 +382,10 @@ class CrawlRunner:
                 Evidence.job_id == self.job_id, Evidence.kept.is_(True), Evidence.website == "",
                 Evidence.verdict.in_(("Confirmed", "Likely")))).scalars().all()
             homeless = [{"company": e.company, "verdict": e.verdict, "quote": e.quote, "url": e.url,
-                         "date": e.evidence_date, "type": e.source_type, "strength": e.strength} for e in homeless]
+                         "date": e.evidence_date, "type": e.source_type, "strength": e.strength,
+                         "source": e.source or "case_studies"} for e in homeless]
+            country_facts = db.execute(select(CompanyFact.company, CompanyFact.value).where(
+                CompanyFact.job_id == self.job_id, CompanyFact.kind == "country")).all()
         if not (named and d.countries) and not homeless:
             return []
         self.note("search", f"Matching {len(named) + len(homeless)} named companies to registry entries "
@@ -398,25 +406,61 @@ class CrawlRunner:
                 if res.country:
                     settled += 1
                     r.hint["country"], r.hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
+        elsewhere_names = {
+            c.casefold() for c, val in country_facts
+            if d.countries and val and val not in d.countries
+        }
         best: dict[str, dict[str, Any]] = {}
         for e in homeless:
             key = e["company"].casefold()
+            if key in elsewhere_names:
+                continue
             if key not in best or e["strength"] > best[key]["strength"]:
                 best[key] = e
-        for e in best.values():
+        ordered_homeless = sorted(best.values(), key=lambda e: -e["strength"])
+        places = [COUNTRY_QIDS.get(c, ("", c))[1] for c in d.countries]
+        place = places[0] if len(places) == 1 else ""
+        can_search = search_configured(self.settings.searxng_url)
+        finder = (WebsiteFinder(self.client, self.settings.searxng_url, self.fetch_text,
+                                hub=SearchHub.from_settings(self.client, self.settings.searxng_url))
+                  if can_search else None)
+        sem = asyncio.Semaphore(WEBSITE_LOOKUP_CONCURRENCY)
+
+        async def resolve_one(e: dict[str, Any]) -> tuple[dict[str, Any], Any, str, str]:
             res = await resolver.resolve(e["company"])
-            self.facts += resolution_facts(e["company"], registered_domain(res.website) if res.website else "",
-                                           res)
-            if not res.website:
+            if d.countries and res.country and res.country not in d.countries:
+                return e, res, "", ""
+            if res.website:
+                return e, res, res.website, f"{res.by}: {res.detail}"
+            if finder is None:
+                return e, res, "", ""
+            async with sem:
+                site, how = await finder.find(e["company"], context=place, unverified_ok=True)
+            return e, res, site, how
+
+        for e, res, site, how in await asyncio.gather(*(resolve_one(e) for e in ordered_homeless)):
+            self.facts += resolution_facts(e["company"], registered_domain(site) if site else "", res)
+            if d.countries and res.country and res.country not in d.countries:
                 continue
-            hint = {"company_name": e["company"], "website_url": res.website, "uses_technology": e["verdict"],
+            if not res.website and finder is not None:
+                self.facts.append({"site": registered_domain(site) if site else "", "company": e["company"],
+                                   "kind": "website", "value": site, "by": "web search", "detail": how,
+                                   "source_url": e["url"], "quote": ""})
+                self.note("search" if site else "skipped",
+                          f"Website of {e['company']}: " + (f"{site} ({how})" if site else f"none taken ({how})"),
+                          site or None, source=e["source"])
+            if not site:
+                continue
+            hint = {"company_name": e["company"], "website_url": site, "uses_technology": e["verdict"],
                     "evidence": e["quote"], "evidence_url": e["url"], "evidence_date": e["date"],
-                    "evidence_type": e["type"], "_source": e["url"], "_strength": e["strength"]}
+                    "evidence_type": e["type"], "_source": e["url"], "_strength": e["strength"],
+                    "_website_unverified": UNVERIFIED in how}
             if res.country:
                 hint["country"], hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
-            added.append(DiscoveryResult(res.website, "case_studies", hint, referrer=e["url"]))
-            self.note("search", f"Website of {e['company']} from {res.by.removeprefix('registry: ')}: "
-                                f"{res.website}", res.website, source="registries")
+            added.append(DiscoveryResult(site, e["source"], {k: v for k, v in hint.items() if v}, referrer=e["url"]))
+            if res.website:
+                self.note("search", f"Website of {e['company']} from {res.by.removeprefix('registry: ')}: "
+                                    f"{res.website}", res.website, source="registries")
         self.save_facts()
         notes.append(f"registries: {settled} of {len(named)} named companies placed in a country; "
                      f"{len(added)} of {len(best)} proven companies without a website got one")

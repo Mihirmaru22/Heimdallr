@@ -24,7 +24,7 @@ from app.crawl.urlnorm import registered_domain
 from app.evidence.products import product_for
 from app.extract.deterministic import NARROW_MAILBOX_RE, NOT_CONTACT_RE, PERSONAL_MAILBOX_RE, ROLE_WORD_RE
 from app.extract.records import CONTACT_HINTS
-from app.models import CrawlJob, DiscoveredUrl, Evidence, ExtractedRecord, ExtractionSchema, FetchedPage
+from app.models import CrawlJob, CrawlJobEvent, DiscoveredUrl, Evidence, ExtractedRecord, ExtractionSchema, FetchedPage
 
 NAME_NOISE = {"inc", "corp", "corporation", "co", "company", "companies", "holding", "holdings", "group", "ltd",
               "plc", "sa", "nv", "ag", "se", "llc", "lp", "the", "and", "of", "international", "de"}
@@ -62,6 +62,14 @@ def score_job(db, job_id: uuid.UUID, key: dict[str, Any] | None = None) -> dict[
     out: dict[str, str] = {}
     if job.finished_at:  # from the job's creation, so source searches before the crawl are counted
         out["time (s)"] = str(round((job.finished_at - (job.created_at or job.started_at)).total_seconds()))
+    quota_cut = bool((job.counters or {}).get("quota_cut")) or bool(db.execute(
+        select(CrawlJobEvent.id).where(
+            CrawlJobEvent.job_id == job_id,
+            CrawlJobEvent.message.ilike("%daily allowance used up%"),
+        ).limit(1)
+    ).first())
+    if quota_cut:
+        out["status"] = "quota-cut (invalid)"
 
     # --- funnel ---------------------------------------------------------------------------------------
     ev = db.execute(select(Evidence).where(Evidence.job_id == job_id)).scalars().all()
@@ -133,10 +141,11 @@ def score_job(db, job_id: uuid.UUID, key: dict[str, Any] | None = None) -> dict[
         hit = [site for site, s in per_site.items() if s["pages"] >= budget]
         out["sites that used the whole page budget"] = _pct(len(hit), len(per_site))
 
-    # --- model calls -----------------------------------------------------------------------------------
-    from app.services.common import model_call_lines
+    # --- model & search calls --------------------------------------------------------------------------
+    from app.services.common import model_call_lines, search_call_lines
 
     out.update(dict(model_call_lines(job)))
+    out.update(dict(search_call_lines(job)))
 
     # --- answer key ------------------------------------------------------------------------------------
     if key:
