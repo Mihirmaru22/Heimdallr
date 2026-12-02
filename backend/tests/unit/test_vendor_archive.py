@@ -111,3 +111,40 @@ def test_sitemap_addresses_wrapped_in_cdata_are_read():
             "</sitemap><sitemap><loc> https://www.veeva.com/page-sitemap.xml </loc></sitemap></sitemapindex>")
     assert LOC.findall(text) == ["https://www.veeva.com/customer-stories-sitemap.xml",
                                  "https://www.veeva.com/page-sitemap.xml"]
+
+
+def test_releases_on_product_site_follow_customer_stories_and_other_product_stories_rank_last():
+    netsuite = product_for("Oracle NetSuite")
+    uk = "https://www.netsuite.co.uk/portal/uk/"
+    oliver = uk + "company/newsroom/oliver-bonas-sees-ns-as-the-perfect-fit-for-its-growth-journey.shtml"
+    story = uk + "customer-testimonials/vivobarefoot-retail.shtml"
+    other = "https://www.oracle.com/customers/some-database-user/"
+    title_named = "https://www.oracle.com/customers/acme-corp/"
+    assert keep(oliver, netsuite)
+    assert choose(
+        [other, oliver, story, title_named],
+        netsuite,
+        titles={title_named: "Acme runs Oracle NetSuite ERP"},
+    ) == [title_named, story, oliver, other]
+
+
+def test_maker_hosts_skips_docs_and_learning_subdomains_and_site_pages_queries_case_studies():
+    hub = FakeHub([
+        Hit("https://docs.ptc.com/en/windchill/help", "Windchill Docs", "", "fake"),
+        Hit("https://mylearn.ptc.com/course/windchill", "Windchill Learn", "", "fake"),
+        Hit("https://www.ptc.com/en/case-studies/hp-minimizes-complexity", "HP Windchill Case Study", "", "fake"),
+    ])
+    p = VendorArchiveProvider()
+    p.hub = hub
+    hosts = asyncio.run(p.maker_hosts(None, WINDCHILL))
+    assert "docs.ptc.com" not in hosts and "mylearn.ptc.com" not in hosts
+    assert "www.ptc.com" in hosts
+
+    found = asyncio.run(p.site_pages("www.ptc.com", WINDCHILL))
+    assert found == ["https://www.ptc.com/en/case-studies/hp-minimizes-complexity"]
+    assert 'site:www.ptc.com "Windchill" "case study"' in hub.queries
+    assert p.meta[found[0]][0] == "HP Windchill Case Study"
+    # VendorArchiveProvider.rank preserves named/story > product-site newsroom > other-product story order.
+    other = "https://www.ptc.com/en/case-studies/other-creo-story"
+    p.meta[other] = ("", "")
+    assert sorted([other, found[0]], key=lambda u: p.rank(u, WINDCHILL, ["US"])) == [found[0], other]

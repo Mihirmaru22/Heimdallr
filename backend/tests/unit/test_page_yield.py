@@ -25,3 +25,25 @@ def test_yields_start_from_the_measured_seed_and_learn_from_every_run(tmp_path):
     again = Yields(tmp_path / "page_yield.json")
     assert again.rate("offer") > before and json.loads((tmp_path / "page_yield.json").read_text())["offer"]["read"] > 50
     assert again.rate("never-seen") == 0.5  # a kind no run has seen starts at one half
+
+
+def test_learning_and_docs_subdomains_or_paths_with_story_never_count_as_customer_stories():
+    assert page_kind("https://mylearn.oracle.com/ou/story/netsuite-overview") != "story"
+    assert page_kind("https://docs.oracle.com/en/cloud/saas/netsuite/story/help") != "story"
+    assert page_kind("https://www.ptc.com/en/training/course/windchill-customer-story") != "story"
+    assert page_kind("https://www.ptc.com/en/case-studies/hp-minimizes-complexity") == "story"
+
+
+def test_yields_are_isolated_per_provider(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.discovery.page_yield.get_settings", lambda: type("S", (), {"data_dir": str(tmp_path)})())
+    va = Yields(provider="vendor_archive")
+    cs = Yields(provider="case_studies")
+    for _ in range(50):
+        va.record("news", True)
+    va.save()
+    cs_after = Yields(provider="case_studies")
+    va_after = Yields(provider="vendor_archive")
+    assert va_after.path.name == "page_yield_vendor_archive.json"
+    assert cs_after.path.name == "page_yield_case_studies.json"
+    assert va_after.rate("news") > cs.rate("news")
+    assert cs_after.rate("news") == cs.rate("news")
