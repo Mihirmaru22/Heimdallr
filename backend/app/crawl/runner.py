@@ -35,7 +35,7 @@ from app.crawl.urlnorm import (
     url_hash,
 )
 from app.db import session_scope, utcnow
-from app.discovery.providers import DiscoveryError, providers_for
+from app.discovery.providers import COUNTRY_QIDS, DiscoveryError, providers_for
 from app.discovery.relevance import (
     COUNTRY_UNKNOWN,
     IN_COUNTRY,
@@ -47,7 +47,7 @@ from app.discovery.relevance import (
     unreadable,
 )
 from app.discovery.sitecheck import SiteChecker
-from app.discovery.websites import site_name
+from app.discovery.websites import WebsiteFinder, site_name
 from app.evidence.judge import proof_confidence
 from app.evidence.site import SiteProof
 from app.extract.deterministic import (
@@ -69,7 +69,7 @@ from app.models import (
     FetchedPage,
     UrlStatus,
 )
-from app.search import JOB_CACHE
+from app.search import JOB_CACHE, search_configured
 from app.services.companies import is_proof_source
 from app.services.state_machine import log_event
 from app.spec.models import ExtractionSpec, Semantic
@@ -415,20 +415,34 @@ class CrawlRunner:
             key = e["company"].casefold()
             if key not in best or e["strength"] > best[key]["strength"]:
                 best[key] = e
+        place = " ".join(COUNTRY_QIDS[c][1] for c in d.countries[:1] if c in COUNTRY_QIDS)
+        finder = (WebsiteFinder(self.client, self.settings.searxng_url, self.fetch_text)
+                  if search_configured(self.settings.searxng_url) else None)
         for e in best.values():
             res = await resolver.resolve(e["company"])
-            self.facts += resolution_facts(e["company"], registered_domain(res.website) if res.website else "",
-                                           res)
-            if not res.website:
+            verified_site = ""
+            if not res.country and not res.website and finder is not None:
+                # Ambiguous one-word names ("EnerSys", "SRAM", "HP") stay unconfirmed without a website: verify
+                # the homepage by reading it first, then re-resolve so the registry entity's website confirms it.
+                site, how = await finder.find(e["company"], context=place, unverified_ok=False)
+                if site:
+                    verified_site = site
+                    self.facts.append({"site": registered_domain(site), "company": e["company"],
+                                       "kind": "website", "value": site, "by": "web search", "detail": how,
+                                       "source_url": e["url"], "quote": ""})
+                    res = await resolver.resolve(e["company"], site)
+            target = res.website or verified_site
+            self.facts += resolution_facts(e["company"], registered_domain(target) if target else "", res)
+            if not target:
                 continue
-            hint = {"company_name": e["company"], "website_url": res.website, "uses_technology": e["verdict"],
+            hint = {"company_name": e["company"], "website_url": target, "uses_technology": e["verdict"],
                     "evidence": e["quote"], "evidence_url": e["url"], "evidence_date": e["date"],
                     "evidence_type": e["type"], "_source": e["url"], "_strength": e["strength"]}
             if res.country:
                 hint["country"], hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
-            added.append(DiscoveryResult(res.website, "case_studies", hint, referrer=e["url"]))
-            self.note("search", f"Website of {e['company']} from {res.by.removeprefix('registry: ')}: "
-                                f"{res.website}", res.website, source="registries")
+            added.append(DiscoveryResult(target, "case_studies", hint, referrer=e["url"]))
+            from_who = f" from {res.by.removeprefix('registry: ')}" if res.website else " (verified on homepage)"
+            self.note("search", f"Website of {e['company']}{from_who}: {target}", target, source="registries")
         self.save_facts()
         notes.append(f"registries: {settled} of {len(named)} named companies placed in a country; "
                      f"{len(added)} of {len(best)} proven companies without a website got one")

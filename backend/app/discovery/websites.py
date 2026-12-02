@@ -35,10 +35,13 @@ def name_words(company: str) -> list[str]:
 
 
 def domain_fits(domain: str, company: str) -> bool:
-    """"accuray.com" fits "ACCURAY INC"; "bloomberg.com" does not."""
+    """"accuray.com" fits "ACCURAY INC"; "hp.com" fits "HP"; "bloomberg.com" does not."""
     label = domain.split(".")[0]
     words = name_words(company)
-    return len(label) >= 3 and (label in "".join(words) or any(len(w) >= 3 and w in label for w in words))
+    joined = "".join(words)
+    if len(label) == 2:
+        return label == joined
+    return len(label) >= 3 and (label in joined or any(len(w) >= 3 and w in label for w in words))
 
 
 def site_name(company: str, domain: str) -> str:
@@ -55,12 +58,14 @@ def site_name(company: str, domain: str) -> str:
 
 
 def names_company(text: str, company: str) -> bool:
-    """The page says the company's name: its distinctive words together, as written ("CommScope")."""
+    """The page says the company's name: its distinctive words together, as written ("CommScope", "HP")."""
     words = [w for w in name_words(company) if len(w) >= 3]
-    if not words:
-        return False
-    flat = re.sub(r"[^a-z0-9]+", "", text.lower())
-    return "".join(words) in flat or all(re.search(rf"\b{re.escape(w)}\b", text, re.I) for w in words)
+    if words:
+        flat = re.sub(r"[^a-z0-9]+", "", text.lower())
+        return "".join(words) in flat or all(re.search(rf"\b{re.escape(w)}\b", text, re.I) for w in words)
+    short_words = set(name_words(company))
+    tokens = [t for t in re.findall(r"[A-Za-z0-9]+", company) if t.lower() in short_words and len(t) >= 2]
+    return bool(tokens) and all(re.search(rf"\b{re.escape(t)}\b", text) for t in tokens)
 
 
 # The reason a website search gives when it kept a site whose homepage it could not read: search agreed on the site,

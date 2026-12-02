@@ -414,7 +414,11 @@ class CaseStudiesProvider:
                     self._say("skipped", f"Not looking up {ev['company']}'s website: {why}")
                     continue
                 deliverable.append(ev)
-            for ev in deliverable[:d.max_results]:
+            # Check past the first max_results proof rows when earlier rows lack a website (e.g. headline names),
+            # stopping once we have queued max_results sites or checked 3x that cap.
+            for ev in deliverable[:max(d.max_results * 3, d.max_results)]:
+                if len(results) >= d.max_results:
+                    break
                 site, how = await finder.find(ev["company"], context=self.place, unverified_ok=True)
                 ev["website"] = site
                 self._say("search" if site else "skipped", f"Website of {ev['company']}: "

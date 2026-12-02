@@ -171,9 +171,14 @@ def _match(rec: ExtractedRecord, entry: dict[str, Any]) -> bool:
     site = registered_domain(str(rec.data.get("website_url") or "")) if rec.data.get("website_url") else ""
     if entry.get("website") and site and registered_domain(entry["website"]) == site:
         return True
-    want = name_key(entry.get("company", ""))
     have = name_key(str(rec.data.get("company_name") or ""))
-    return bool(want and have and (want in have or have in want))
+    if not have:
+        return False
+    for name in [entry.get("company", ""), *(entry.get("aliases") or [])]:
+        want = name_key(name)
+        if want and (want in have or have in want):
+            return True
+    return False
 
 
 def _against_key(included: list[ExtractedRecord], key: dict[str, Any]) -> dict[str, str]:
@@ -202,8 +207,14 @@ def _against_key(included: list[ExtractedRecord], key: dict[str, Any]) -> dict[s
 def _same(entry: dict[str, Any], name: str, url: str) -> bool:
     if entry.get("website") and url and registered_domain(entry["website"]) == registered_domain(url):
         return True
-    want, have = name_key(entry.get("company", "")), name_key(name)
-    return bool(want and have and (want in have or have in want))
+    have = name_key(name)
+    if not have:
+        return False
+    for label in [entry.get("company", ""), *(entry.get("aliases") or [])]:
+        want = name_key(label)
+        if want and (want in have or have in want):
+            return True
+    return False
 
 
 def _where_lost(db, job_id: uuid.UUID, recs: list[ExtractedRecord], ev: list[Evidence], key: dict[str, Any],
