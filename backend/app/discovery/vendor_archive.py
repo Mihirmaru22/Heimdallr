@@ -97,25 +97,24 @@ def page_key(url: str) -> str:
 def archive_tier(url: str, product: Product, title: str = "",
                  hit: set[str] | frozenset[str] = frozenset()) -> tuple[int, int]:
     """Ranking tier within vendor_archive:
-    0: site-search hits naming the product
-    1: slug or search title names the product
-    2: customer stories on a product-specific site
-    3: newsroom releases on a product-specific site
-    4: other-product case studies (last). Within tier 0/1, stories come before releases."""
+    0: customer stories whose slug/title names the product or that site search found
+    1: customer stories on a product-specific site
+    2: newsroom/releases naming the product or on a product-specific site
+    3: other pages (articles/guides) found by site search
+    4: other-product case studies (last)."""
     story = page_kind(url, title) == "story"
+    searched = page_key(url) in hit
     named = names_product(url, product) or bool(title and product.mentioned_in(title))
     prod_site = product_site(url, product)
-    if page_key(url) in hit:
-        tier = 0
-    elif named:
-        tier = 1
-    elif story and prod_site:
-        tier = 2
-    elif release(url, product):
-        tier = 3
-    else:
-        tier = 4
-    return (tier, int(not story))
+    if story and (searched or named):
+        return (0, 0 if searched else 1)
+    if story and prod_site:
+        return (1, 0)
+    if release(url, product) or (searched and page_kind(url, title) == "news"):
+        return (2, 0 if searched else 1 if named else 2)
+    if searched:
+        return (3, 0)
+    return (4, 0)
 
 
 def choose(urls: list[str], product: Product, limit: int = MAX_CANDIDATES,
@@ -243,12 +242,13 @@ class VendorArchiveProvider(CaseStudiesProvider):
         return out
 
     def rank(self, url: str, product: Product, countries: list[str]) -> tuple:
-        """Preserve vendor_archive's reading tiers during _read_loop: searched/named first, then product-site
-        stories, then newsroom, then other-product case studies last, with country as an intra-tier tie-breaker."""
+        """Preserve vendor_archive's reading tiers during _read_loop: named/searched stories first, then
+        product-site stories, then newsroom/releases, then searched articles, then other-product case studies
+        last, preferring asked-country hosts and hits within each tier."""
         title, snippet = self.meta.get(url, ("", ""))
         tier, sub = archive_tier(url, product, title=title, hit=getattr(self, "searched_keys", frozenset()))
         country_hit = self._country_hit(url, f"{title} {snippet}", countries)
-        return (tier, sub, -int(country_hit), self.order.get(url, len(self.order)))
+        return (tier, -int(country_hit), sub, self.order.get(url, len(self.order)))
 
     async def search(self, client: httpx.AsyncClient, product: Product) -> list[str]:
         """Candidate pages: the maker's stories and product releases from its sitemaps (no search for pages)."""

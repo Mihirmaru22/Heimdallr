@@ -148,3 +148,8 @@ def test_maker_hosts_skips_docs_and_learning_subdomains_and_site_pages_queries_c
     other = "https://www.ptc.com/en/case-studies/other-creo-story"
     p.meta[other] = ("", "")
     assert sorted([other, found[0]], key=lambda u: p.rank(u, WINDCHILL, ["US"])) == [found[0], other]
+
+    # Searched article/guide pages do not starve product-site stories or newsroom releases.
+    guide = "https://www.netsuite.com/portal/resource/articles/erp-guide.shtml"
+    uk_news = "https://www.netsuite.co.uk/portal/uk/company/newsroom/oliver-bonas.shtml"
+    assert choose([guide, uk_news], product_for("Oracle NetSuite"), searched=[guide]) == [uk_news, guide]
