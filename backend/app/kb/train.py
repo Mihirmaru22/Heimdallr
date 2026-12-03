@@ -1,12 +1,14 @@
 """Train the homepage classifier on teacher labels (kb.teach_label) and say how good it is.
 
-Four heads, each a softmax regression on the page's sentence vector (numpy, no extra library):
+Five heads, each a softmax regression on the page's sentence vector (numpy, no extra library):
 
 - real_page: yes / no, on every labelled page;
 - tech_company: yes / no, on real pages;
 - micro_sector: on tech companies, for micro-sectors with at least MIN_EXAMPLES examples (the
   rest cannot be learned yet and are reported as such, not guessed);
-- offering: product / service / both / none, on real pages.
+- offering: product / service / both / none, on real pages;
+- audience: b2b / b2c / b2g / mixed, on real pages the teacher gave an audience (pages it left
+  unclear are not examples of any class).
 
 Besides the page vector, a head can read the page's words: TF-IDF over unigrams and bigrams of
 the first WORDS_CHARS characters (vocabulary learned from the labelled pages, numpy only). The
@@ -254,7 +256,7 @@ class LabelModel:
 
 def train(examples: list[tuple[list[float], dict]], embed_model: str, texts=None, chunks: int = 1) -> LabelModel:
     """examples: (sentence vector, teacher label as a dict with real_page, tech_company,
-    micro_sector, offering, and optionally the company's PDL industry, used as a feature).
+    micro_sector, offering, optionally audience, and optionally the company's PDL industry, used as a feature).
     texts: each page's word text (app.kb.classify.word_text); without them no head reads words."""
     labels = [t for _, t in examples]
     counts_ind: dict[str, int] = {}
@@ -272,9 +274,12 @@ def train(examples: list[tuple[list[float], dict]], embed_model: str, texts=None
         "micro_sector": [(i, t["micro_sector"]) for i, t in enumerate(labels)
                          if t["tech_company"] and t["micro_sector"]],
         "offering": [(i, t["offering"]) for i, t in enumerate(labels) if t["real_page"]],
+        "audience": [(i, t["audience"]) for i, t in enumerate(labels) if t["real_page"] and t.get("audience")],
     }
     heads, reports, uses_words = {}, [], {}
     for name, pairs in targets.items():
+        if name == "audience" and not pairs:
+            continue  # teacher labels from before the audience field: no head, as in older models
         counts: dict[str, int] = {}
         for _, c in pairs:
             counts[c] = counts.get(c, 0) + 1

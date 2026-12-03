@@ -529,7 +529,7 @@ def kb_train(teacher: str) -> None:
         rows = conn.execute(
             """SELECT h.title, h.description, h.text, t.real_page, t.tech_company, t.micro_sector, t.offering,
                       (SELECT industry FROM kb.pdl_company c WHERE c.domain = t.domain
-                       ORDER BY c.industry IS NULL LIMIT 1)
+                       ORDER BY c.industry IS NULL LIMIT 1), t.audience
                FROM kb.teach_label t JOIN kb.homepage h USING (domain)
                WHERE t.error IS NULL AND t.real_page IS NOT NULL AND t.model = %s""", (teacher,)
         ).fetchall()
@@ -540,8 +540,8 @@ def kb_train(teacher: str) -> None:
     print(f"Embedding {len(rows):,} labelled homepages with {classify.MODEL} ({chunks} parts each)...", flush=True)
     embedder = classify.Embedder()
     vectors = classify.embed_pages(embedder, [r[:3] for r in rows], chunks)
-    labels = [{"real_page": r[3], "tech_company": r[4], "micro_sector": r[5], "offering": r[6], "industry": r[7]}
-              for r in rows]
+    labels = [{"real_page": r[3], "tech_company": r[4], "micro_sector": r[5], "offering": r[6], "industry": r[7],
+               "audience": r[8]} for r in rows]
     print("Training: each head is cross-validated with and without the page's words...", flush=True)
     model = train.train(list(zip(vectors, labels, strict=True)), embedder.name,
                         texts=[classify.word_text(*r[:3]) for r in rows], chunks=chunks)
