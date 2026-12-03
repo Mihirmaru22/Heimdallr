@@ -10,10 +10,24 @@ def test_contact_and_careers_links_are_picked_from_the_homepage():
              ("https://acme.com/contact-us/form?x=1", "Write to us"), ("https://other.com/contact", "Contact"),
              ("https://acme.com/news", "News"), ("https://boards.greenhouse.io/acme", "Open roles")]
     assert pages.choose_links(links, "acme.com") == {"contact": "https://acme.com/kontakt",
-                                                      "careers": "https://boards.greenhouse.io/acme"}
+                                                      "careers": "https://boards.greenhouse.io/acme",
+                                                      "about": "https://acme.com/about"}
     assert pages.choose_links([("https://www.acme.com/careers", "Careers")], "acme.com") == {
         "careers": "https://www.acme.com/careers"}
     assert pages.choose_links([("https://acme.com/blog", "Blog")], "acme.com") == {}
+
+
+def test_team_about_and_products_pages_are_picked_once_each_on_the_site():
+    links = [("https://acme.com/", "Home"), ("https://acme.com/#about", "About"),
+             ("https://acme.com/company/leadership", "Leadership"), ("https://acme.com/who-we-are", "Who we are"),
+             ("https://acme.com/solutions", "Solutions"), ("https://other.com/products", "Products"),
+             ("https://acme.com/about-us/team", "About us")]
+    assert pages.choose_links(links, "acme.com") == {"team": "https://acme.com/company/leadership",
+                                                      "about": "https://acme.com/who-we-are",
+                                                      "offers": "https://acme.com/solutions"}
+    # one page that fits two kinds is read once, as the first kind
+    assert pages.choose_links([("https://acme.com/about/team", "Our team")], "acme.com") == {
+        "team": "https://acme.com/about/team"}
 
 
 def test_job_ads_are_links_to_single_positions():

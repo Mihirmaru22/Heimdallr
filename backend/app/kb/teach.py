@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from app.kb.classify import MICRO_SECTORS
+from app.kb.classify import MICRO_SECTORS, RICH_FIELDS
 
 OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen2.5:7b"
@@ -120,7 +120,7 @@ def ask(client, model: str, prompt: str) -> str:
 
 def select_pages(conn, limit: int, model: str, same_as: str | None = None, tech_share: float = 0.5,
                  seed: int = 7, uncertain: bool = False, biggest_first: bool = False,
-                 countries: str | None = None) -> list[tuple]:
+                 countries: str | None = None, sizes: str | None = None) -> list[tuple]:
     """Homepages this model has not labelled yet: half from companies PDL files under Technology
     (tech companies are rare, and the classifier needs examples of every micro-sector), half from
     the rest. With same_as, only pages that model labelled, so two models are compared on the
@@ -133,7 +133,8 @@ def select_pages(conn, limit: int, model: str, same_as: str | None = None, tech_
 
     With biggest_first, the largest companies (PDL size band) come first, in that order, optionally
     only in `countries` ("GB,IN,US"): for a teacher that labels the companies that matter most
-    directly, not only as examples."""
+    directly, not only as examples. sizes ("51-500") keeps only companies whose PDL size band starts
+    in that range."""
     has_labels = uncertain and conn.execute("SELECT to_regclass('kb.company_label')").fetchone()[0] is not None
     doubt = ("l.real_score, l.tech_score, l.tech_company, l.micro_sector" if has_labels
              else "NULL::real, NULL::real, NULL::boolean, NULL::text")
@@ -153,6 +154,11 @@ def select_pages(conn, limit: int, model: str, same_as: str | None = None, tech_
         (model, same_as, same_as),
     ).fetchall()
     rows = [r for r in rows if page_for_model(r[2], r[3], r[4])]
+    from app.kb.homepages import parse_sizes
+
+    band = parse_sizes(sizes)
+    if band:
+        rows = [r for r in rows if band[0] <= size_rank(r[12]) <= band[1]]
     if biggest_first:
         wanted = {c.strip().upper() for c in (countries or "").split(",") if c.strip()}
         rows = [r for r in rows if not wanted or (r[13] or "").upper() in wanted]
@@ -220,6 +226,7 @@ DO $$ BEGIN  -- one row per page and model (it was one per page), so models can 
 END $$;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS sector text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS niche text;
+ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS audience text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS offers text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS address text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS people text;
@@ -227,7 +234,7 @@ ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS phone text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS tools text;
 ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS pages_read timestamptz;
-"""
+""" + "".join(f"ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS {f} text;\n" for f in RICH_FIELDS)  # noqa: S608
 
 # The profile a teacher can add beyond the four labels (Claude does, when it labels companies directly):
 # sector (one of SECTORS, the same 20 our PDL industry mapping uses), niche (what kind of company, in a
@@ -236,11 +243,15 @@ ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS pages_read timestamptz;
 # leaders or team members the page names, with their role ("Jane Doe (CEO); ..."). People are personal
 # data, kept by Ronak's decision of 2026-11-25 in their own column so that one DROP COLUMN (here and in
 # kb.company_label) removes them if that is ever required.
-PROFILE_FIELDS = ("sector", "niche", "offers", "address", "people")
+PROFILE_FIELDS = ("sector", "niche", "offers", "address", "people", "audience")
+# Who the company sells to: businesses, consumers, governments, or more than one of them.
+AUDIENCES = frozenset({"b2b", "b2c", "b2g", "mixed"})
 # From the contact and careers pages (app.kb.pages): the company phone and mailbox (never a person's),
 # and tools: software and services the company's job ads say it works with (technographics).
 PAGE_FIELDS = ("address", "phone", "email", "people", "tools")
 ALL_FIELDS = PROFILE_FIELDS + ("phone", "email", "tools")
+# Everything a teacher can fill when it reads all of a company's pages at once (export_profiles).
+FULL_FIELDS = ALL_FIELDS + RICH_FIELDS
 
 
 def _sectors() -> frozenset[str]:
@@ -255,10 +266,12 @@ SECTORS = _sectors()
 
 
 def _clean(profile: dict[str, str], fields: tuple[str, ...]) -> dict[str, str | None]:
-    clean = {k: (profile.get(k) or "").strip()[:300] for k in fields}
+    clean = {k: (profile.get(k) or "").strip()[:500] for k in fields}
     clean = {k: (None if v in ("", "-", "none") else v) for k, v in clean.items()}
     if "sector" in clean and clean["sector"] not in SECTORS:
         clean["sector"] = None
+    if "audience" in clean and clean["audience"] is not None:
+        clean["audience"] = clean["audience"].lower() if clean["audience"].lower() in AUDIENCES else None
     return clean
 
 
@@ -331,6 +344,57 @@ def export_contacts(conn, path, limit: int, model: str) -> int:
             w.writerow([d, " | ".join(k.get("contact", [])), " | ".join(k.get("careers", [])),
                         " | ".join(k.get("job", []))])
     return min(limit, len(order))
+
+
+PROFILE_PAGE_CHARS = {"about": 1500, "offers": 1500, "team": 1200, "contact": 800, "careers": 600, "job": 500}
+
+
+def export_profiles(conn, path, limit: int, model: str, countries: str | None = None,
+                    sizes: str | None = None) -> int:
+    """Every page we hold of a company in one row (homepage, then about, products/services, team,
+    contact, careers and job ads from app.kb.pages), for a teacher that writes the full profile
+    (FULL_FIELDS) from all of them at once. Sites whose pages have been tried (kb.company_page_run)
+    and that this teacher has not read whole yet (pages_read), biggest companies first."""
+    import csv
+
+    from app.kb.homepages import parse_sizes
+
+    wanted = [c.strip().upper() for c in (countries or "").split(",") if c.strip()]
+    rows = conn.execute(
+        """SELECT h.domain, h.url, h.title, h.description, h.text, p.name, p.industry, p.size, p.iso2
+           FROM kb.homepage h
+           JOIN kb.company_page_run r ON r.domain = h.domain
+           JOIN LATERAL (SELECT name, industry, size, iso2 FROM kb.pdl_company c WHERE c.domain = h.domain
+                         AND (cardinality(%s::text[]) = 0 OR c.iso2 = ANY(%s))
+                         ORDER BY c.sector IS NULL LIMIT 1) p ON true
+           WHERE h.found
+             AND NOT EXISTS (SELECT 1 FROM kb.teach_label t WHERE t.domain = h.domain AND t.model = %s
+                             AND t.pages_read IS NOT NULL)""", (wanted, wanted, model)).fetchall()
+    band = parse_sizes(sizes)
+    rows = [r for r in rows if page_for_model(r[2], r[3], r[4])
+            and (not band or band[0] <= size_rank(r[7]) <= band[1])]
+    rows.sort(key=lambda r: (-size_rank(r[7]), r[0]))
+    rows = rows[:limit]
+    pages: dict[str, dict[str, list[str]]] = {}
+    for domain, kind, url, title, text in conn.execute(
+            "SELECT domain, kind, url, title, text FROM kb.company_page WHERE domain = ANY(%s) ORDER BY domain, url",
+            ([r[0] for r in rows],)).fetchall():
+        cap = PROFILE_PAGE_CHARS.get(kind, 500)
+        pages.setdefault(domain, {}).setdefault(kind, []).append(
+            " ".join(f"{url} {title or ''} {text or ''}".split())[:cap])
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["domain", "name", "linkedin_industry", "size", "country", "url", "page", "tail",
+                    "about", "offers", "team", "contact", "careers", "jobs"])
+        for domain, url, title, description, text, name, industry, size, iso2 in rows:
+            flat = " ".join((text or "").split())
+            tail = flat[-TAIL_CHARS:] if len(flat) > PAGE_CHARS + TAIL_CHARS else flat[PAGE_CHARS:]
+            k = pages.get(domain, {})
+            w.writerow([domain, name or "", industry or "", size or "", iso2 or "", url or "",
+                        page_for_model(title, description, text), tail,
+                        *(" | ".join(k.get(kind, [])) for kind in ("about", "offers", "team", "contact", "careers",
+                                                                     "job"))])
+    return len(rows)
 
 
 def save(conn, domain: str, label: TeachLabel | None, model: str, seconds: float, error: str | None) -> None:
@@ -429,13 +493,13 @@ def export_sample(conn, path, size: int, seed: int = 7) -> int:
 
 
 def export_pages(conn, path, limit: int, model: str, tech_share: float = 0.5, uncertain: bool = False,
-                 biggest_first: bool = False, countries: str | None = None) -> int:
+                 biggest_first: bool = False, countries: str | None = None, sizes: str | None = None) -> int:
     """Pages for a teacher outside Ollama (a person, or Claude in the project thread): what the
     model would be shown, with empty answer columns to fill. import_labels reads it back."""
     import csv
 
     rows = select_pages(conn, limit, model, tech_share=tech_share, uncertain=uncertain,
-                        biggest_first=biggest_first, countries=countries)
+                        biggest_first=biggest_first, countries=countries, sizes=sizes)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["domain", "name", "linkedin_industry", "url", "page", "tail", "real_page", "tech_company",
@@ -479,7 +543,8 @@ def import_labels(conn, path, model: str) -> Summary:
             except (ValueError, KeyError) as exc:
                 error = f"{type(exc).__name__}: {str(exc)[:120]}"
             save(conn, domain, label, model, 0.0, error)
-            if label and any(row.get(k) for k in PROFILE_FIELDS):
-                save_profile(conn, domain, model, row)
+            if label and any(row.get(k) for k in FULL_FIELDS):
+                rich = any(row.get(k) for k in RICH_FIELDS + ("phone", "email", "tools"))
+                _merge(conn, domain, model, _clean(row, FULL_FIELDS), ", pages_read = now()" if rich else "")
             summary.add(label, 0.0, error.split(":")[0] if error else None)
     return summary

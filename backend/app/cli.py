@@ -762,7 +762,7 @@ def kb_load_sp500(skip_crawl: bool = False, refresh: bool = False, js_fallback: 
 
 def kb_homepages(limit: int | None, iso2: str | None, crawl: list[str] | None, concurrency: int, sample: bool,
                  crawl_count: int, again: bool, own_fetch: bool, biggest_first: bool = False,
-                 own_lanes: int = 128, midmarket: bool = False) -> None:
+                 own_lanes: int = 128, sizes: str | None = None) -> None:
     import asyncio
     import time
     from pathlib import Path
@@ -781,7 +781,7 @@ def kb_homepages(limit: int | None, iso2: str | None, crawl: list[str] | None, c
             domains = domains[:limit] if limit else domains
         else:
             domains = homepages.select_domains(
-                conn, limit=limit, iso2=iso2, sample=sample, biggest_first=biggest_first, midmarket=midmarket
+                conn, limit=limit, iso2=iso2, sample=sample, biggest_first=biggest_first, sizes=sizes
             )
         print(f"Reading {len(domains):,} homepages from Common Crawl, {concurrency} at a time...", flush=True)
         summary = homepages.Summary()
@@ -866,7 +866,7 @@ def _label_model_path():
 def kb_teach(model: str, limit: int, export_sample: int, export_path: str | None, same_as: str | None,
              export_pages: int = 0, import_file: str | None = None, tech_share: float = 0.5,
              uncertain: bool = False, biggest_first: bool = False, countries: str | None = None,
-             export_contacts: int = 0) -> None:
+             export_contacts: int = 0, sizes: str | None = None, export_profiles: int = 0) -> None:
     import time
     from pathlib import Path
 
@@ -891,9 +891,18 @@ def kb_teach(model: str, limit: int, export_sample: int, export_path: str | None
             print(f"Wrote the contact/careers pages of {teach.export_contacts(conn, path, export_contacts, model):,} "
                   f"sites to {path}.")
             return
+        if export_profiles:
+            from app.kb import pages
+
+            conn.execute(pages.SCHEMA_SQL)
+            path = Path(export_path or "profile_pages.csv")
+            n = teach.export_profiles(conn, path, export_profiles, model, countries, sizes)
+            print(f"Wrote all pages of {n:,} companies to {path} (not yet read whole by {model}).")
+            return
         if export_pages:
             path = Path(export_path or "teach_pages.csv")
-            n = teach.export_pages(conn, path, export_pages, model, tech_share, uncertain, biggest_first, countries)
+            n = teach.export_pages(conn, path, export_pages, model, tech_share, uncertain, biggest_first, countries,
+                                   sizes)
             print(f"Wrote {n:,} pages to {path} "
                   f"(not yet labelled by {model}).")
             return
@@ -941,7 +950,7 @@ def kb_train(teacher: str) -> None:
         rows = conn.execute(
             """SELECT h.title, h.description, h.text, t.real_page, t.tech_company, t.micro_sector, t.offering,
                       (SELECT industry FROM kb.pdl_company c WHERE c.domain = t.domain
-                       ORDER BY c.industry IS NULL LIMIT 1)
+                       ORDER BY c.industry IS NULL LIMIT 1), t.audience
                FROM kb.teach_label t JOIN kb.homepage h USING (domain)
                WHERE t.error IS NULL AND t.real_page IS NOT NULL AND t.model = %s""", (teacher,)
         ).fetchall()
@@ -952,8 +961,8 @@ def kb_train(teacher: str) -> None:
     print(f"Embedding {len(rows):,} labelled homepages with {classify.MODEL} ({chunks} parts each)...", flush=True)
     embedder = classify.Embedder()
     vectors = classify.embed_pages(embedder, [r[:3] for r in rows], chunks)
-    labels = [{"real_page": r[3], "tech_company": r[4], "micro_sector": r[5], "offering": r[6], "industry": r[7]}
-              for r in rows]
+    labels = [{"real_page": r[3], "tech_company": r[4], "micro_sector": r[5], "offering": r[6], "industry": r[7],
+               "audience": r[8]} for r in rows]
     print("Training: each head is cross-validated with and without the page's words...", flush=True)
     model = train.train(list(zip(vectors, labels, strict=True)), embedder.name,
                         texts=[classify.word_text(*r[:3]) for r in rows], chunks=chunks)
@@ -965,7 +974,7 @@ def kb_train(teacher: str) -> None:
 
 
 def kb_pages(limit: int, countries: str | None, lanes: int, with_tech: bool = True,
-             retry_misses: bool = False, js_fallback: bool = False) -> None:
+             retry_misses: bool = False, js_fallback: bool = False, sizes: str | None = None) -> None:
     import asyncio
     import multiprocessing
     import os
@@ -986,9 +995,10 @@ def kb_pages(limit: int, countries: str | None, lanes: int, with_tech: bool = Tr
         conn.execute(pages.SCHEMA_SQL)
         if with_tech:
             conn.execute(tech.SCHEMA_SQL)
-        sites = pages.select_sites(conn, limit, countries, retry_misses=retry_misses)
+        sites = pages.select_sites(conn, limit, countries, retry_misses=retry_misses, sizes=sizes)
         countries_by_domain = homepages.country_map(conn, [d for d, _u in sites])
-        print(f"Reading contact and careers pages of {len(sites):,} sites, {lanes} at a time...", flush=True)
+        print(f"Reading contact, careers, about, team and products pages of {len(sites):,} sites, "
+              f"{lanes} at a time...", flush=True)
         done, kinds, misses = 0, Counter(), Counter()
         tech_hits = 0
         pending_tech: dict[str, list[tech.TechMatch]] = {}
@@ -1363,6 +1373,8 @@ def main() -> None:
     p.add_argument("--country", default=None, help="only companies in these countries (ISO codes, e.g. IN or GB,IN,US)")
     p.add_argument("--biggest-first", action="store_true",
                    help="largest companies (PDL size) first, skipping domains already read")
+    p.add_argument("--sizes", default=None, metavar="LO-HI",
+                   help="only companies whose PDL size band starts in this range, e.g. 51-500 (51-200 and 201-500)")
     p.add_argument("--crawl", action="append", default=None,
                    help="Common Crawl crawl id; repeat for several (default: the newest --crawls)")
     p.add_argument("--crawls", type=int, default=3,
@@ -1370,7 +1382,7 @@ def main() -> None:
     p.add_argument("--concurrency", type=int, default=4, help="requests at a time (default 4; be gentle)")
     p.add_argument("--sample", action="store_true", help="a random sample of domains (for trials)")
     p.add_argument("--again", action="store_true", help="re-read the domains already in kb.homepage")
-    p.add_argument("--midmarket", action="store_true", help="only companies in 51-200 or 201-500 bands")
+    p.add_argument("--midmarket", action="store_true", help="shortcut for --sizes 51-500")
     p.add_argument("--own-lanes", type=int, default=128,
                    help="with --own-fetch: different sites fetched at a time (default 128)")
     p.add_argument("--own-fetch", action="store_true",
@@ -1390,8 +1402,12 @@ def main() -> None:
     p.add_argument("--biggest-first", action="store_true",
                    help="with --export-pages: the largest companies first (PDL size), for labelling them directly")
     p.add_argument("--country", default=None, help="with --biggest-first: only these countries, e.g. GB,IN,US")
+    p.add_argument("--sizes", default=None, metavar="LO-HI",
+                   help="only companies whose PDL size band starts in this range, e.g. 51-500 (51-200 and 201-500)")
     p.add_argument("--export-contacts", type=int, default=0, metavar="N",
                    help="write the contact/careers pages (kb-pages) of N sites --model has not read yet")
+    p.add_argument("--export-profiles", type=int, default=0, metavar="N",
+                   help="write every page held of N companies (homepage + kb-pages), biggest first, for a full profile")
     p.add_argument("--import", dest="import_file", default=None, metavar="FILE",
                    help="read labels filled into an --export-pages CSV, saved under --model (e.g. claude)")
     p.add_argument("--same-pages-as", default=None, metavar="MODEL",
@@ -1440,10 +1456,12 @@ def main() -> None:
     p.add_argument("--no-js", action="store_true", help="skip Playwright SPA rendering fallback")
     p.add_argument("--homepages-only", action="store_true",
                    help="fetch missing homepages, DNS, and labels without crawling subpages")
-    p = sub.add_parser("kb-pages", help="read each company's contact page, careers page and a few job ads")
+    p = sub.add_parser("kb-pages",
+                       help="read each company's contact, careers, about, team and products pages and job ads")
     p.add_argument("--limit", type=int, default=10000, help="at most this many sites (default 10000)")
     p.add_argument("--country", default=None, help="only companies in these countries, e.g. GB,IN,US")
     p.add_argument("--lanes", type=int, default=128, help="different sites at a time (default 128)")
+    p.add_argument("--sizes", default=None, metavar="LO-HI", help="only companies of this PDL size, e.g. 51-500")
     p.add_argument("--no-tech", action="store_true", help="skip webappanalyzer and job-ad tech extraction")
     p.add_argument("--retry-misses", action="store_true",
                    help="retry prior home_unreadable, no_contact_or_careers_link, and linked_pages_unreadable sites")
@@ -1487,7 +1505,7 @@ def main() -> None:
     if args.cmd == "kb-teach":
         return kb_teach(args.model, args.limit, args.export_sample, args.out, args.same_pages_as, args.export_pages,
                         args.import_file, args.tech_share, args.uncertain, args.biggest_first, args.country,
-                        args.export_contacts)
+                        args.export_contacts, args.sizes, args.export_profiles)
     if args.cmd == "kb-train":
         return kb_train(args.teacher)
     if args.cmd == "kb-load-gleif":
@@ -1520,7 +1538,7 @@ def main() -> None:
         return kb_load_sp500(args.skip_crawl, args.refresh, not args.no_js, args.homepages_only)
     if args.cmd == "kb-pages":
         return kb_pages(args.limit, args.country, args.lanes, with_tech=not args.no_tech,
-                        retry_misses=args.retry_misses, js_fallback=args.js_fallback)
+                        retry_misses=args.retry_misses, js_fallback=args.js_fallback, sizes=args.sizes)
     if args.cmd == "kb-branches":
         return kb_branches(args.limit)
     if args.cmd == "kb-load-overture":
@@ -1532,8 +1550,9 @@ def main() -> None:
     if args.cmd == "kb-load-companies-house":
         return kb_load_companies_house(args.file, args.report_only, args.force)
     if args.cmd == "kb-homepages":
+        use_sizes = args.sizes or ("51-500" if args.midmarket else None)
         return kb_homepages(args.limit, args.country, args.crawl, args.concurrency, args.sample, args.crawls,
-                            args.again, args.own_fetch, args.biggest_first, args.own_lanes, args.midmarket)
+                            args.again, args.own_fetch, args.biggest_first, args.own_lanes, use_sizes)
     if args.cmd == "kb-load-pdl":
         return kb_load_pdl(args.file, args.report_only, args.force)
     if args.cmd == "job-report":

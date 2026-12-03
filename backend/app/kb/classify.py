@@ -138,6 +138,8 @@ class Label:
     micro_top3: list[tuple[str, float]]
     offering: str | None
     offering_score: float
+    audience: str | None = None  # b2b / b2c / b2g / mixed; None when unsure, not real, or the model has no head
+    audience_score: float = 0.0
 
 
 class Classifier:
@@ -150,6 +152,7 @@ class Classifier:
         self.embed, self.model = embed, model
         self.micro_min = min_probability if min_probability is not None else model.threshold("micro_sector")
         self.offer_min = model.threshold("offering")
+        self.audience_min = model.threshold("audience")
 
     def label(self, domains: Sequence[str], pages: Sequence,
               industries: Sequence[str | None] | None = None) -> list[Label]:
@@ -166,10 +169,13 @@ class Classifier:
             is_real, is_tech = real >= 0.5, real >= 0.5 and tech >= 0.5
             chosen = micro[0][0] if is_tech and micro and micro[0][1] >= self.micro_min else None
             offering = (offer[0] if offer[1] >= self.offer_min else "unsure") if is_real else None
+            aud = max(probs["audience"][i].items(), key=lambda x: x[1]) if probs.get("audience") and \
+                probs["audience"][i] else (None, 0.0)
+            audience = aud[0] if is_real and aud[0] and aud[1] >= self.audience_min else None
             out.append(Label(domain, is_real, round(real, 4), is_tech if is_real else None, round(tech, 4),
                              chosen, round(micro[0][1], 4) if micro else 0.0,
                              [(n, round(p, 4)) for n, p in micro[:3]],
-                             offering, round(offer[1], 4)))
+                             offering, round(offer[1], 4), audience, round(aud[1], 4)))
         return out
 
 
@@ -204,6 +210,12 @@ class Summary:
         return "\n".join(lines)
 
 
+# The richer profile a teacher writes when it reads several pages of a company (homepage, about, team,
+# products/services, contact, careers): what it does in one line, the industries it serves, customers and
+# partners it names, where it has offices, certifications it holds, how it charges, and the staff count the
+# site itself states. Text, as the site words it; kept in kb.teach_label and carried to kb.company_label.
+RICH_FIELDS = ("description", "serves", "clients", "partners", "locations", "certifications", "pricing", "staff")
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kb.company_label (
     domain text PRIMARY KEY,
@@ -222,12 +234,22 @@ ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS tech_company boolean;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS tech_score real;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS sector text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS niche text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS audience text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS audience_score real;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS offers text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS address text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS people text;  -- personal data: see app.kb.teach
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS phone text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS email text;
 ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS tools text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS description text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS serves text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS clients text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS partners text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS locations text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS certifications text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS pricing text;
+ALTER TABLE kb.company_label ADD COLUMN IF NOT EXISTS staff text;
 """
 
 
@@ -235,17 +257,18 @@ def save(conn, label: Label, model: str, source_url: str | None) -> None:
     conn.execute(
         """INSERT INTO kb.company_label (domain, real_page, real_score, tech_company, tech_score, micro_sector,
                                          micro_score, micro_top3, offering, offering_score, model, source_url,
-                                         labelled_at)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                                         audience, audience_score, labelled_at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
            ON CONFLICT (domain) DO UPDATE SET real_page = EXCLUDED.real_page, real_score = EXCLUDED.real_score,
                tech_company = EXCLUDED.tech_company, tech_score = EXCLUDED.tech_score,
                micro_sector = EXCLUDED.micro_sector, micro_score = EXCLUDED.micro_score,
                micro_top3 = EXCLUDED.micro_top3, offering = EXCLUDED.offering,
                offering_score = EXCLUDED.offering_score, model = EXCLUDED.model,
-               source_url = EXCLUDED.source_url, labelled_at = now()""",
+               source_url = EXCLUDED.source_url, audience = EXCLUDED.audience,
+               audience_score = EXCLUDED.audience_score, labelled_at = now()""",
         (label.domain, label.real_page, label.real_score, label.tech_company, label.tech_score,
          label.micro_sector, label.micro_score, json.dumps(label.micro_top3), label.offering,
-         label.offering_score, model, source_url),
+         label.offering_score, model, source_url, label.audience, label.audience_score),
     )
 
 
@@ -255,17 +278,21 @@ def apply_teacher(conn, teacher: str) -> int:
     every classifier pass, which would otherwise overwrite them."""
     if conn.execute("SELECT to_regclass('kb.teach_label')").fetchone()[0] is None:
         return 0
+    for f in RICH_FIELDS:  # a teach_label made before the richer profile lacks these columns
+        conn.execute(f"ALTER TABLE kb.teach_label ADD COLUMN IF NOT EXISTS {f} text")
     cur = conn.execute(
         """INSERT INTO kb.company_label (domain, real_page, real_score, tech_company, tech_score, micro_sector,
                                          micro_score, micro_top3, offering, offering_score, model, source_url,
-                                         sector, niche, offers, address, people, phone, email, tools, labelled_at)
+                                         sector, niche, offers, address, people, phone, email, tools, audience,
+                                         {rich}, labelled_at)
            SELECT t.domain, t.real_page, 1.0, CASE WHEN t.real_page THEN t.tech_company END,
                   CASE WHEN t.tech_company THEN 1.0 ELSE 0.0 END, t.micro_sector,
                   CASE WHEN t.micro_sector IS NULL THEN 0.0 ELSE 1.0 END,
                   CASE WHEN t.micro_sector IS NULL THEN '[]'::jsonb
                        ELSE jsonb_build_array(jsonb_build_array(t.micro_sector, 1.0)) END,
                   CASE WHEN t.real_page THEN t.offering END, 1.0, 'teacher:' || t.model, h.url,
-                  t.sector, t.niche, t.offers, t.address, t.people, t.phone, t.email, t.tools, now()
+                  t.sector, t.niche, t.offers, t.address, t.people, t.phone, t.email, t.tools, t.audience,
+                  {t_rich}, now()
            FROM kb.teach_label t JOIN kb.homepage h ON h.domain = t.domain AND h.found
            WHERE t.model = %s AND t.error IS NULL AND t.real_page IS NOT NULL
            ON CONFLICT (domain) DO UPDATE SET real_page = EXCLUDED.real_page, real_score = EXCLUDED.real_score,
@@ -275,7 +302,12 @@ def apply_teacher(conn, teacher: str) -> int:
                offering_score = EXCLUDED.offering_score, model = EXCLUDED.model,
                source_url = EXCLUDED.source_url, sector = EXCLUDED.sector, niche = EXCLUDED.niche,
                offers = EXCLUDED.offers, address = EXCLUDED.address, people = EXCLUDED.people,
-               phone = EXCLUDED.phone, email = EXCLUDED.email, tools = EXCLUDED.tools, labelled_at = now()""",
+               phone = EXCLUDED.phone, email = EXCLUDED.email, tools = EXCLUDED.tools,
+               audience = coalesce(EXCLUDED.audience, kb.company_label.audience),
+               audience_score = CASE WHEN EXCLUDED.audience IS NULL THEN kb.company_label.audience_score ELSE 1.0 END,
+               {set_rich}, labelled_at = now()""".format(  # noqa: S608 - field names are fixed constants
+            rich=", ".join(RICH_FIELDS), t_rich=", ".join(f"t.{f}" for f in RICH_FIELDS),
+            set_rich=", ".join(f"{f} = EXCLUDED.{f}" for f in RICH_FIELDS)),
         (teacher,),
     )
     return cur.rowcount

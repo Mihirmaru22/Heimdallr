@@ -152,3 +152,20 @@ def test_page_chunks_add_the_next_part_of_the_page():
     assert len(classify.page_chunks("T", None, text, chunks=1)) == 1
     vecs = classify.embed_pages(fake_embed, [("T", None, text), "short"], 2)
     assert len(vecs) == 2 and abs(np.linalg.norm(vecs[1]) - 1) < 1e-9
+
+
+def test_audience_head_learns_from_pages_the_teacher_gave_an_audience():
+    aud = {"payroll": "b2b", "security": "b2b", "lawyer": "b2c"}
+    data = []
+    for i in range(12):
+        for key, (text, label) in PAGES.items():
+            data.append((fake_embed([f"{text} page{i}"])[0], {**label, "audience": aud.get(key)}))
+    model = train.train(data, "fake")
+    reports = {r.name: r for r in model.reports}
+    assert reports["audience"].examples == 36  # real pages with an audience; parked pages are not examples
+    assert model.heads["audience"][0] == ["b2b", "b2c"]
+    c = classify.Classifier(fake_embed, model)
+    payroll, lawyer, parked = c.label(["p.co", "l.co", "x.co"], [PAGES["payroll"][0], PAGES["lawyer"][0],
+                                                                PAGES["parked"][0]])
+    assert (payroll.audience, lawyer.audience, parked.audience) == ("b2b", "b2c", None)
+    assert "audience" not in {r.name for r in train.train(examples(), "fake").reports}  # no labels, no head

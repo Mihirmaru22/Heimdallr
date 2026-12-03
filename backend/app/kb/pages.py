@@ -1,11 +1,14 @@
-"""A company's contact page, careers page and a few job ads, found from its homepage's own links.
+"""A company's own pages beyond the homepage, found from the homepage's own links: contact, careers and a
+few job ads, and the about, team (leadership) and products/services pages.
 
 The contact page (or Impressum) carries the address, the company phone and mailbox; the careers
 page and its job ads name the software the company works with (technographics). For each site:
 one fetch of the homepage for its links, then the best contact link, the best careers link (on the
 site, or on a known job board such as Greenhouse or Lever) and up to JOB_ADS job ads linked from
-the careers page. Same rules as the homepage fetch (app.kb.sitefetch): robots.txt obeyed, one try
-per request, refusals never retried. Nothing is guessed: a page is read only if a link points to it.
+the careers page, and the best about, team and products/services links on the site (what the company
+does, who leads it, what it sells, for the full profile a teacher writes). Same rules as the
+homepage fetch (app.kb.sitefetch): robots.txt obeyed, one try per request, refusals never retried.
+Nothing is guessed: a page is read only if a link points to it.
 """
 
 from __future__ import annotations
@@ -49,12 +52,22 @@ JOB_BOARDS = ("greenhouse.io", "lever.co", "myworkdayjobs.com", "smartrecruiters
               "personio.de", "personio.com", "breezy.hr", "jazzhr.com", "applytojob.com", "successfactors.com",
               "taleo.net", "oraclecloud.com", "zohorecruit.com", "freshteam.com", "darwinbox.in", "keka.com")
 TRUST_CENTERS = ("vanta.com", "drata.com", "safebase.io", "secureframe.com", "conveyor.com", "whistic.com")
+ABOUT_WORDS = ("about", "who we are", "our story", "our company", "company profile", "über uns", "ueber-uns",
+               "qui sommes", "a propos", "à propos", "quienes somos", "quiénes somos", "chi siamo", "over ons",
+               "sobre nosotros", "sobre nos", "hakkimizda", "company overview")
+TEAM_WORDS = ("team", "leadership", "management", "our people", "board", "directors", "founders", "executives",
+              "meet the", "who's who", "equipo", "équipe", "equipe", "vorstand", "geschäftsführung", "management team")
+OFFER_WORDS = ("products", "product", "services", "service", "solutions", "what we do", "capabilities",
+               "offerings", "industries", "platform", "produkte", "leistungen", "produits", "productos",
+               "servicios", "prodotti", "servizi")
+# Kinds in the order a URL is claimed: a link that fits two kinds is read once, as the first.
+SITE_KINDS = (("contact", CONTACT_WORDS), ("team", TEAM_WORDS), ("about", ABOUT_WORDS), ("offers", OFFER_WORDS))
 JOB_PATH_RE = re.compile(r"/(jobs?|positions?|vacanc(y|ies)|openings?|careers?)/[^/?#]+", re.I)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kb.company_page (
     domain text NOT NULL,
-    kind text NOT NULL,          -- contact, careers, job, security
+    kind text NOT NULL,          -- contact, careers, job, security, locations, about, team, offers
     url text NOT NULL,
     title text,
     text text,
@@ -127,22 +140,33 @@ def _security_score(url: str, text: str, domain: str) -> int:
 
 
 def choose_links(links: list[tuple[str, str]], domain: str) -> dict[str, str]:
-    """The best contact, careers and security/trust links on a homepage; shorter paths win ties."""
+    """The best link of each kind (contact, careers, team, about, offers, locations, security);
+    shorter paths win ties, and no page is chosen for two kinds."""
     best: dict[str, tuple[int, int, str]] = {}
+    home_paths = {"", "/"}
     for url, text in links:
-        if not url.startswith(("http://", "https://")):
+        if not url.startswith(("http://", "https://")) or (
+            urlsplit(url).path in home_paths and _host(url) in (domain.lower(), f"www.{domain.lower()}")
+        ):
             continue
-        candidates = (
-            ("contact", _score(url, text, CONTACT_WORDS) if _on_site(url, domain) else 0),
-            ("locations", _score(url, text, LOCATION_WORDS) if _on_site(url, domain) else 0),
-            ("careers", 2 if _on_board(url) else (_score(url, text, CAREER_WORDS) if _on_site(url, domain) else 0)),
+        on_site = _on_site(url, domain)
+        candidates = [
+            ("contact", _score(url, text, CONTACT_WORDS) if on_site else 0),
+            ("careers", 2 if _on_board(url) else (_score(url, text, CAREER_WORDS) if on_site else 0)),
+            ("team", _score(url, text, TEAM_WORDS) if on_site else 0),
+            ("about", _score(url, text, ABOUT_WORDS) if on_site else 0),
+            ("offers", _score(url, text, OFFER_WORDS) if on_site else 0),
+            ("locations", _score(url, text, LOCATION_WORDS) if on_site else 0),
             ("security", _security_score(url, text, domain)),
-            ("leadership", _score(url, text, LEADERSHIP_WORDS) if _on_site(url, domain) else 0),
-        )
+        ]
         for kind, score in candidates:
             if score and (kind not in best or (score, -len(url)) > best[kind][:2]):
                 best[kind] = (score, -len(url), url)
-    return {kind: url for kind, (_s, _l, url) in best.items()}
+    chosen: dict[str, str] = {}
+    for kind in ("contact", "careers", "team", "about", "offers", "locations", "security"):
+        if kind in best and best[kind][2].rstrip("/") not in {u.rstrip("/") for u in chosen.values()}:
+            chosen[kind] = best[kind][2]
+    return chosen
 
 
 def job_links(links: list[tuple[str, str]], careers_url: str, limit: int = JOB_ADS) -> list[str]:
@@ -184,7 +208,7 @@ def page_from(domain: str, kind: str, url: str, html: str,
         limit = SECURITY_TEXT_CHARS
     else:
         limit = TEXT_CHARS
-    ppl = extract_leadership(doc) if kind == "leadership" else []
+    ppl = extract_leadership(doc) if kind in ("team", "leadership") else []
     return (
         CompanyPage(domain, kind, url, doc.title[:500], doc.text[:limit], emails, addresses, phones, ppl),
         doc.links,
@@ -332,8 +356,9 @@ def save(conn, domain: str, pages: list[CompanyPage], miss: str) -> None:
 
 
 def select_sites(conn, limit: int, countries: str | None = None,
-                 retry_misses: bool = False) -> list[tuple[str, str]]:
+                 retry_misses: bool = False, sizes: str | None = None) -> list[tuple[str, str]]:
     """(domain, homepage url) of found homepages not yet tried (or missed when retry_misses=True)."""
+    from app.kb.homepages import parse_sizes
     from app.kb.teach import size_rank
 
     wanted = [c.strip().upper() for c in (countries or "").split(",") if c.strip()]
@@ -358,5 +383,8 @@ def select_sites(conn, limit: int, countries: str | None = None,
             (wanted, "own"),
         ).fetchall()
     rows = [r for r in rows if not wanted or r[3]]
+    band = parse_sizes(sizes)
+    if band:
+        rows = [r for r in rows if any(band[0] <= size_rank(x) <= band[1] for x in r[2])]
     rows.sort(key=lambda r: (not r[4], -max(size_rank(x) for x in r[2]), r[0]))
     return [(r[0], r[1]) for r in rows[:limit]]
