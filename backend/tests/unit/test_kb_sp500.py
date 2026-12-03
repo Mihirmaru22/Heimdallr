@@ -77,3 +77,15 @@ def test_parse_sparql_ticker_rows_groups_by_upper_symbol():
          "website": {"value": "https://corporate.exxonmobil.com/"}},
     ])
     assert rows["XOM"][0]["website"] == "https://corporate.exxonmobil.com/"
+
+
+
+def test_is_public_render_url_blocks_private_ips():
+    import asyncio
+
+    from app.kb import sp500
+
+    assert not hasattr(sp500, "OVERRIDES")
+    assert asyncio.run(sp500._is_public_render_url("http://127.0.0.1/admin")) is False
+    assert asyncio.run(sp500._is_public_render_url("http://169.254.169.254/latest/meta-data/")) is False
+    assert asyncio.run(sp500._is_public_render_url("file:///etc/passwd")) is False

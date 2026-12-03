@@ -110,8 +110,8 @@ def score(job_ids: list[str], key_path: str | None) -> None:
     with session_scope(bypass=True) as db:
         cards = [score_job(db, uuid.UUID(j), key) for j in job_ids]
     names = list(dict.fromkeys(k for c in cards for k in c))
-    long = {n for n in names if n == "key: missing" or n.startswith(("key: lost at", "key: candidate stage",
-                                                                     "company search note"))}  # under the table
+    long = {n for n in names if n in ("key: missing", "key: answer row sources") or n.startswith(
+        ("key: lost at", "key: candidate stage", "company search note"))}  # under the table
     names = [n for n in names if n not in long]
     width = max(len(n) for n in names)
     print(" " * width + "  " + "  ".join(j[:8].ljust(22) for j in job_ids))
@@ -567,7 +567,8 @@ def kb_load_mca(path: str, force: bool) -> None:
     print(f"Loaded in {time.monotonic() - t0:.1f}s: {cov.report()}")
 
 
-def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550) -> None:
+def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550,
+                   uk_officers: bool = False) -> None:
     import time
     from pathlib import Path
 
@@ -588,6 +589,10 @@ def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550) 
         with psycopg.connect(kb_dsn(), autocommit=True) as conn:
             m = people.load_sec_officers(conn, limit=limit, user_agent=settings.user_agent)
         print(f"Loaded {m:,} SEC Form 4 officer/director rows into kb.company_person.")
+    if uk_officers:
+        with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+            u = people.load_uk_officers(conn, limit=limit, user_agent=settings.user_agent)
+        print(f"Loaded {u:,} UK Companies House officer rows into kb.company_person.")
 
 
 def kb_link_registers(refresh: bool) -> None:
@@ -1437,7 +1442,8 @@ def main() -> None:
     p = sub.add_parser("kb-load-people", help="load Wikidata & SEC Form 4 leadership into kb.company_person")
     p.add_argument("--refresh", action="store_true", help="refetch Wikidata SPARQL instead of using cache")
     p.add_argument("--sec-officers", action="store_true", help="also load SEC Form 4 executives & directors")
-    p.add_argument("--limit", type=int, default=550, help="max SEC issuers for Form 4 scan (default 550)")
+    p.add_argument("--limit", type=int, default=550, help="max SEC/UK entities per officer scan (default 550)")
+    p.add_argument("--uk-officers", action="store_true", help="also load UK CH officers if API key set")
     p = sub.add_parser("kb-link-registers", help="two-signal link of UK CH, CIN, and GLEIF LEI to domains")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata LEI SPARQL")
     p = sub.add_parser("kb-link-sec", help="resolve domains/QIDs for all listed SEC issuers via Wikidata")
@@ -1521,7 +1527,7 @@ def main() -> None:
     if args.cmd == "kb-load-mca":
         return kb_load_mca(args.file, args.force)
     if args.cmd == "kb-load-people":
-        return kb_load_people(args.refresh, args.sec_officers, args.limit)
+        return kb_load_people(args.refresh, args.sec_officers, args.limit, args.uk_officers)
     if args.cmd == "kb-link-registers":
         return kb_link_registers(args.refresh)
     if args.cmd == "kb-link-sec":

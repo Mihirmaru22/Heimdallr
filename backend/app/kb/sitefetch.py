@@ -60,6 +60,9 @@ def own_fetcher(client: httpx.AsyncClient, user_agent: str, concurrency: int = O
                         last = "robots_disallowed" if "disallowed by" in decision.reason else "robots_unreachable"
                         continue
                     result = await fetcher.fetch(url, attempts=2)
+                except (httpx.InvalidURL, UnicodeError, ValueError):
+                    last = "site_invalid_url"
+                    break
                 except FetchError as exc:
                     last = f"site_{exc.kind}"
                     if exc.kind.startswith("http_4") or exc.kind == "blocked":

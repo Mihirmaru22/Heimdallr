@@ -301,3 +301,78 @@ def load_sec_officers(conn, limit: int = 550, user_agent: str = "HeimdallrKB/1.0
                 clean,
             )
     return len(clean)
+
+
+
+def load_uk_officers(conn, limit: int = 500, api_key: str | None = None,
+                     user_agent: str = "HeimdallrKB/1.0") -> int:
+    """Load UK Companies House officers for linked UK companies when COMPANIES_HOUSE_API_KEY is configured."""
+    import os
+
+    key = (api_key or os.environ.get("COMPANIES_HOUSE_API_KEY") or "").strip()
+    if not key:
+        return 0
+    conn.execute(SCHEMA_SQL)
+    rows = conn.execute(
+        """SELECT DISTINCT ON (l.reg_id) l.reg_id, l.domain
+           FROM kb.domain_register_link l
+           WHERE l.registry = 'uk_company'
+             AND NOT EXISTS (
+                 SELECT 1 FROM kb.company_person p
+                 WHERE p.company_number = l.reg_id AND p.source = 'companies_house_officers'
+             )
+           ORDER BY l.reg_id
+           LIMIT %s""",
+        (limit,),
+    ).fetchall()
+    if not rows:
+        return 0
+    records: list[dict] = []
+    with httpx.Client(
+        timeout=15.0,
+        auth=(key, ""),
+        headers={"User-Agent": user_agent},
+    ) as client:
+        for num, dom in rows:
+            time.sleep(0.55)  # stay comfortably under 600 requests / 5 minutes
+            url = f"https://api.company-information.service.gov.uk/company/{num}/officers"
+            try:
+                resp = client.get(url)
+                if resp.status_code != 200:
+                    continue
+                items = resp.json().get("items") or []
+            except (httpx.HTTPError, ValueError):
+                continue
+            for item in items:
+                name = " ".join((item.get("name") or "").split()).strip()
+                role = " ".join((item.get("officer_role") or "").split()).strip()
+                if not name or not role:
+                    continue
+                off_href = ((item.get("links") or {}).get("officer") or {}).get("appointments") or ""
+                off_id = off_href.strip("/").split("/")[1] if "/officers/" in off_href else None
+                records.append({
+                    "domain": dom,
+                    "cik": None,
+                    "company_number": num,
+                    "full_name": name[:200],
+                    "raw_role": role[:120],
+                    "person_qid": None,
+                    "officer_id": f"uk:{off_id}" if off_id else None,
+                    "start_date": item.get("appointed_on"),
+                    "end_date": item.get("resigned_on"),
+                    "source": "companies_house_officers",
+                    "source_url": url,
+                })
+    if records:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """INSERT INTO kb.company_person (
+                       domain, cik, company_number, full_name, raw_role,
+                       person_qid, officer_id, start_date, end_date, source, source_url
+                   ) VALUES (
+                       %(domain)s, %(cik)s, %(company_number)s, %(full_name)s, %(raw_role)s,
+                       %(person_qid)s, %(officer_id)s, %(start_date)s, %(end_date)s, %(source)s, %(source_url)s
+                   )""",
+                records,
+            )
+    return len(records)

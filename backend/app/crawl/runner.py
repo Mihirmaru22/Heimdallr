@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -15,6 +16,7 @@ import time
 import uuid
 from datetime import timedelta
 from itertools import zip_longest
+from types import SimpleNamespace
 from typing import Any
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
@@ -79,12 +81,13 @@ log = logging.getLogger("webdata.crawl")
 REGISTRY_CONFIDENCE = {"company_name": 0.92, "website_url": 0.93, "founded_year": 0.85}
 # Proof columns: one piece of proof fills all of them, and the strongest piece wins (see proof_confidence).
 PROOF_KEYS = ("uses_technology", "evidence", "evidence_url", "evidence_date", "evidence_type")
-REGISTRY_METHODS = ("wikidata", "sec_edgar", "gleif", "sec_filings")
+REGISTRY_METHODS = ("brahman", "wikidata", "sec_edgar", "gleif", "sec_filings")
 # Sources whose page named the company and the product together.
 PROOF_METHODS = ("vendor_archive", "case_studies", "news")
 PROOF_NAME_CONFIDENCE = 0.96  # above a page's JSON-LD name (0.95)
 LEASE = timedelta(minutes=5)
-SOURCE_NAMES = {"seeds": "your starting websites", "wikidata": "Wikidata", "sec_edgar": "SEC EDGAR",
+SOURCE_NAMES = {"brahman": "Brahman KB", "seeds": "your starting websites", "wikidata": "Wikidata",
+                "sec_edgar": "SEC EDGAR",
                 "gleif": "GLEIF", "searxng": "web search", "sec_filings": "SEC filings",
                 "case_studies": "case studies and customer stories", "news": "news articles (GDELT)",
                 "vendor_archive": "the maker's own customer stories and press releases"}
@@ -321,9 +324,16 @@ class CrawlRunner:
         finally:
             flusher.cancel()
             JOB_CACHE.reset(cache_token)
-        # Take results from the sources in turn (Wikidata, SEC, web search, Wikidata...), so the first
-        # source cannot fill the whole budget on its own and every source contributes companies.
-        ordered = [r for group in zip_longest(*per_provider) for r in group if r is not None]
+        # Brahman (database of record) is read first; live sources round-robin into remaining slots
+        # (reserving up to 25% of max_results for live discovery when live providers returned results).
+        brahman_hits = [r for lst in per_provider for r in lst if r.method == "brahman"]
+        live_groups = [[r for r in lst if r.method != "brahman"] for lst in per_provider]
+        live_interleaved = [r for group in zip_longest(*live_groups) for r in group if r is not None]
+        if brahman_hits and live_interleaved:
+            cap = max(1, self.spec.discovery.max_results - max(5, self.spec.discovery.max_results // 4))
+            ordered = brahman_hits[:cap] + live_interleaved + brahman_hits[cap:]
+        else:
+            ordered = brahman_hits or live_interleaved
         for r in ordered:
             site = registered_domain(r.url)
             # One entry per website: the first source wins, and later sources only fill in hints
@@ -757,6 +767,72 @@ class CrawlRunner:
             await self._check_code(doc, result.headers, site, candidates)
             await self._check_job_boards(result.text, site, final, candidates)
 
+    def _hint_candidates(self, row: DiscoveredUrl, hint: dict[str, Any],
+                         candidates: dict[str, list[dict[str, Any]]] | None = None
+                         ) -> dict[str, list[dict[str, Any]]]:
+        """Inject discovery/Brahman hints into field candidates without overwriting existing list items."""
+        out: dict[str, list[dict[str, Any]]] = dict(candidates or {})
+        source = str(hint.get("_source") or "")
+        for key, value in hint.items():
+            if key.startswith("_") or value in (None, ""):
+                continue
+            if key in PROOF_KEYS and row.method == "brahman" and not hint.get("_brahman_proof"):
+                continue
+            if key == "website_url" and isinstance(value, str):
+                value = homepage(value)
+            if key in PROOF_KEYS:
+                confidence = proof_confidence(hint.get("uses_technology", ""), hint.get("_strength", 0))
+            elif row.method in REGISTRY_METHODS:
+                confidence = REGISTRY_CONFIDENCE.get(key, 0.85)
+            elif key == "company_name" and row.method in PROOF_METHODS:
+                confidence = PROOF_NAME_CONFIDENCE
+            else:
+                confidence = 0.7
+            src_url = source if source.startswith(("http://", "https://", "brahman://")) else None
+            for name in [f.name for f in self.spec.fields if key in (f.name, f.semantic.value)]:
+                out.setdefault(name, []).append({
+                    "value": value, "method": row.method, "confidence": confidence,
+                    "evidence": f"{row.method}: {source}", "source_url": src_url})
+        return out
+
+    def _try_serve_brahman(self, row: DiscoveredUrl, site: str) -> bool:
+        """Serve complete records directly from Brahman KB, crawling live only when fields or proof are missing."""
+        if row.depth != 0 or row.method != "brahman":
+            return False
+        hint = row.hint or {}
+        company = str(hint.get("company_name") or "")
+        probe_doc = SimpleNamespace(url=row.url, meta={}, links=[], jsonld=[], text="")
+        status, why = country_status(probe_doc, self.spec, "brahman", hint)
+        if status in (OUTSIDE_COUNTRY, COUNTRY_UNKNOWN):
+            return False
+        b_cands = self._hint_candidates(row, hint)
+        have_now = {n for n in self.wanted_fields if any(self._usable(n, c["value"]) for c in b_cands.get(n, []))}
+        missing_fields = self.wanted_fields - have_now
+        needs_live_proof = self.site_proof is not None and not hint.get("_brahman_proof")
+        if missing_fields or needs_live_proof:
+            return False
+        if status == IN_COUNTRY:
+            iso = (re.search(r"based in ([A-Z]{2})\b", why) or [None, ""])[1]
+            self.country_checks[status] = self.country_checks.get(status, 0) + 1
+            self.fact(site, company, "country", iso, why, row.url, country_source("brahman", hint, why))
+            hint = {**hint, "_country": why}
+        if company:
+            self.site_names.setdefault(site, company)
+        if self.site_proof is not None and hint.get("uses_technology") == "Confirmed":
+            self.site_proof.has_proof.add(site)
+            self.site_proof.hint_confirmed.add(site)
+        stub_result = SimpleNamespace(
+            status=200, content_type="application/x-brahman-kb", body=b"",
+            sha256=hashlib.sha256(f"brahman:{self.job_id}:{site}".encode()).hexdigest(),
+        )
+        stub_doc = SimpleNamespace(title=company, text=str(hint.get("description") or ""))
+        self._save_page(row.id, row.url, stub_result, stub_doc, b_cands, hint=hint)
+        self.save_facts()
+        self._site_complete(site, b_cands)
+        self.note("kept", f"Served {site} from Brahman KB (all details verified; skipped live crawl)",
+                  row.url, source="brahman")
+        return True
+
     def _save_page(self, url_id: uuid.UUID, final: str, result, doc: PageDoc,
                    candidates: dict[str, list[dict[str, Any]]], hint: dict[str, Any] | None = None) -> None:
         """The page and its candidates; with `hint`, its frontier row is marked fetched in the same transaction."""
@@ -780,6 +856,8 @@ class CrawlRunner:
             return
         if self._site_page_count(site) >= self.spec.crawl.max_pages_per_site:
             self._finish(row.id, UrlStatus.skipped, "page budget for this site reached")
+            return
+        if self._try_serve_brahman(row, site):
             return
         decision = await self.robots.check(url)
         if not decision.allowed:
@@ -873,31 +951,8 @@ class CrawlRunner:
             self.site_proof.has_proof.add(site)  # its source brought proof (an SEC filing)
             if row.hint["uses_technology"] == "Confirmed":
                 self.site_proof.hint_confirmed.add(site)
-        if row.hint:  # values supplied by discovery (e.g. Wikidata) with their source
-            for key, value in row.hint.items():
-                if key.startswith("_"):
-                    continue
-                # A hint fills the field of that name, or any field using that extractor ("company_industry").
-                if key == "website_url" and isinstance(value, str):
-                    value = homepage(value)  # a registry pointing at an inner page names the site's root
-                if key in PROOF_KEYS:
-                    confidence = proof_confidence(row.hint.get("uses_technology", ""), row.hint.get("_strength", 0))
-                elif row.method in REGISTRY_METHODS:
-                    # A curated registry label beats what a page calls itself ("JNJ.com").
-                    confidence = REGISTRY_CONFIDENCE.get(key, 0.7)
-                elif key == "company_name" and row.method in PROOF_METHODS:
-                    # The name the proof gives ("Manolo Blahnik") is the company the row is about; a page's own
-                    # metadata gave "THE MANOLO BLAHNIK ARCHIVES", "foliosociety" and "TECNI" instead.
-                    confidence = PROOF_NAME_CONFIDENCE
-                else:
-                    confidence = 0.7
-                # The value came from the source (a Wikidata item, a list page), not from this page.
-                source = str(row.hint.get("_source") or "")
-                for name in [f.name for f in self.spec.fields if key in (f.name, f.semantic.value)]:
-                    candidates.setdefault(name, []).append({
-                        "value": value, "method": row.method, "confidence": confidence,
-                        "evidence": f"{row.method}: {source}",
-                        "source_url": source if source.startswith(("http://", "https://")) else None})
+        if row.hint:
+            self._hint_candidates(row, row.hint, candidates)
         await self._proof_checks(doc, result, site, final, candidates)
         self._save_page(row.id, final, result, doc, candidates, hint=hint)
         self.save_facts()

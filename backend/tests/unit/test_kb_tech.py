@@ -25,7 +25,7 @@ def test_dns_matches_mx_txt_and_spf():
     by_src = {(m.tech, m.source): m.category for m in matches}
     assert by_src[("Google Workspace", "dns_mx")] == "Email hosting"
     assert by_src[("Proofpoint", "dns_mx")] == "Email security"
-    assert by_src[("Atlassian", "dns_txt")] == "Collaboration"
+    assert by_src[("Atlassian", "dns_txt_verified")] == "Collaboration"
     assert by_src[("SendGrid", "dns_txt")] == "Email delivery"
 
 

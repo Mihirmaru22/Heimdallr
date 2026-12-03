@@ -25,17 +25,6 @@ WIKIDATA_SPARQL = "https://query.wikidata.org/sparql"
 # Dual-class S&P 500 shares whose Class A/C sibling holds the SEC company_tickers entry.
 CLASS_B_CIK_TICKER: dict[str, str] = {"GOOG": "GOOGL", "FOX": "FOXA", "NWS": "NWSA"}
 
-# Confirmed official corporate domains for constituents lacking P856 on Wikidata or recently rebranded.
-OVERRIDES: dict[str, str] = {
-    "PYPL": "https://www.paypal.com/",
-    "NCLH": "https://www.nclhltd.com/",
-    "VYLR": "https://www.vylor.com/",
-    "TT": "https://www.tranetechnologies.com/",
-    "EXE": "https://www.expandenergy.com/",
-    "DOC": "https://www.healthpeak.com/",
-    "GL": "https://www.globelifeinsurance.com/",
-}
-
 BAD_DOMAINS = {
     "sec.gov", "wikipedia.org", "wikidata.org", "wikimedia.org", "linkedin.com",
     "facebook.com", "twitter.com", "x.com", "instagram.com", "youtube.com",
@@ -273,7 +262,6 @@ def sync_sp500(conn, data_dir: Path, user_agent: str = "HeimdallrKB/1.0",
     # Known found domains in kb.homepage help break multi-domain ties cleanly.
     all_urls = [u for rec in by_cik.values() for u in rec["websites"]]
     all_urls.extend(c["website"] for rows in by_ticker.values() for c in rows)
-    all_urls.extend(OVERRIDES.values())
     cand_domains = sorted({d for d in (_website_domain(u) for u in all_urls) if d})
     known_domains = (
         {r[0] for r in conn.execute(
@@ -300,8 +288,6 @@ def sync_sp500(conn, data_dir: Path, user_agent: str = "HeimdallrKB/1.0",
             urls = [c["website"] for c in tk_rows]
             if not qid and tk_rows:
                 qid = tk_rows[0].get("qid") or ""
-        if sym in OVERRIDES:
-            urls = [OVERRIDES[sym], *urls]
         website, domain = pick_primary_website(urls, sec_name or item["name"], known_domains)
         ind = ", ".join(wd.get("industries") or [])[:300] or None
         desc = (wd.get("description") or "")[:500] or None
@@ -347,6 +333,22 @@ def sync_sp500(conn, data_dir: Path, user_agent: str = "HeimdallrKB/1.0",
                     [(w, cik, w) for w, _, cik, _ in sec_updates],
                 )
     return records
+
+
+
+async def _is_public_render_url(url: str) -> bool:
+    """Allow only http(s) destinations whose resolved IPs pass SSRF netguard checks."""
+    if url in ("about:blank",) or url.startswith("data:"):
+        return True
+    if not url.startswith(("http://", "https://")):
+        return False
+    from app.crawl.netguard import BlockedDestination, check_url
+
+    try:
+        await asyncio.to_thread(check_url, url)
+        return True
+    except BlockedDestination:
+        return False
 
 
 def enrich_sp500_domains(conn, domains: Sequence[str], data_dir: Path, user_agent: str,
@@ -434,7 +436,17 @@ def enrich_sp500_domains(conn, domains: Sequence[str], data_dir: Path, user_agen
                 browser = await pw.chromium.launch(headless=True, executable_path=shell)
                 ctx = await browser.new_context(ignore_https_errors=True)
 
+                async def _guard_route(route) -> None:
+                    if await _is_public_render_url(route.request.url):
+                        await route.continue_()
+                    else:
+                        await route.abort()
+
+                await ctx.route("**/*", _guard_route)
+
                 async def render_js(target_url: str) -> str | None:
+                    if not await _is_public_render_url(target_url):
+                        return None
                     async with js_sem:
                         pg = await asyncio.wait_for(ctx.new_page(), timeout=5.0)
                         try:

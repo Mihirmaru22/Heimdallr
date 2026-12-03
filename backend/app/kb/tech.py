@@ -175,8 +175,8 @@ def dns_matches_from_records(mx_hosts: Sequence[str], txt_records: Sequence[str]
         low = raw.lower()
         for prefix, tech, cat in TXT_VERIFICATIONS:
             if low.startswith(prefix):
-                key = (tech, "dns_txt")
-                found.setdefault(key, TechMatch(tech, cat, "dns_txt", f"TXT: {prefix}..."[:200]))
+                key = (tech, "dns_txt_verified")
+                found.setdefault(key, TechMatch(tech, cat, "dns_txt_verified", f"TXT: {prefix}..."[:200]))
                 break
         if "v=spf1" in low:
             for inc in _SPF_INC_RE.findall(low):
@@ -482,3 +482,20 @@ async def scan_dns_domains(domains: Sequence[str], concurrency: int = 256,
         batch = domains[i:i + concurrency * 4]
         await asyncio.gather(*(worker(d) for d in batch))
     return checked, hits
+
+
+
+def reclassify_txt_verifications(conn) -> int:
+    """Move historical domain-verification TXT rows from source='dns_txt' to 'dns_txt_verified'."""
+    conn.execute("""
+        DELETE FROM kb.company_tech a
+        USING kb.company_tech b
+        WHERE a.domain = b.domain AND a.tech = b.tech
+          AND a.source = 'dns_txt' AND b.source = 'dns_txt_verified'
+          AND a.evidence LIKE 'TXT:%'
+    """)
+    cur = conn.execute(
+        "UPDATE kb.company_tech SET source = 'dns_txt_verified' "
+        "WHERE source = 'dns_txt' AND evidence LIKE 'TXT:%'"
+    )
+    return cur.rowcount

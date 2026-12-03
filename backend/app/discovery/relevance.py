@@ -41,7 +41,7 @@ COUNTRY_NAMES = {"united states": "US", "usa": "US", "us": "US", "united kingdom
 
 COUNTRY_NAMES.update({name.lower(): iso for iso, (_qid, name) in COUNTRY_QIDS.items()})
 COUNTRY_NAMES.update({"united states of america": "US", "people's republic of china": "CN"})
-REGISTRIES = {"wikidata", "sec_edgar", "gleif"}  # sources that already filter by country themselves
+REGISTRIES = {"brahman", "wikidata", "sec_edgar", "gleif"}  # sources that already filter by country themselves
 
 
 def country_iso(value: str | None) -> str | None:

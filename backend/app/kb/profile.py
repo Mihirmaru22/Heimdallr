@@ -8,17 +8,19 @@ from datetime import date
 PROFILE_COLS = (
     "domain", "company_name", "country", "iso2", "city", "state", "size_band", "founded",
     "homepage_found", "homepage_url", "homepage_status", "checked_at",
-    "real_page", "tech_company", "micro_sector", "offering",
+    "real_page", "tech_company", "micro_sector", "offering", "audience",
+    "sector", "niche", "offers", "description", "serves", "clients", "partners",
+    "locations", "certifications", "pricing", "staff",
     "sp500_symbol", "sec_cik", "sec_ticker", "sic", "sic_description",
     "uk_company_number", "uk_status", "uk_incorporated",
     "gleif_lei", "gleif_status", "parent_lei", "ultimate_parent_lei", "parent_name", "ultimate_parent_name",
     "india_cin", "legal_entities",
     "annual_revenue", "revenue_form", "revenue_end", "sec_audited",
     "uk_net_assets", "uk_turnover", "uk_employees",
-    "usaspending_obligated", "usaspending_awards",
+    "usaspending_obligated", "usaspending_subsidiary_obligated", "usaspending_awards",
     "company_phone_count", "branch_phone_count", "clean_email_count", "branch_count",
     "open_jobs", "ats", "leadership_count",
-    "techs", "compliance", "countries", "hiring_departments", "sources",
+    "techs", "verified_tools", "compliance", "countries", "hiring_departments", "sources",
 )
 
 
@@ -41,6 +43,18 @@ def _create_profile_table(conn, name: str) -> None:
             tech_company boolean,
             micro_sector text,
             offering text,
+            audience text,
+            sector text,
+            niche text,
+            offers text,
+            description text,
+            serves text,
+            clients text,
+            partners text,
+            locations text,
+            certifications text,
+            pricing text,
+            staff text,
             sp500_symbol text,
             sec_cik integer,
             sec_ticker text,
@@ -65,6 +79,7 @@ def _create_profile_table(conn, name: str) -> None:
             uk_turnover double precision,
             uk_employees integer,
             usaspending_obligated double precision,
+            usaspending_subsidiary_obligated double precision,
             usaspending_awards integer,
             company_phone_count integer NOT NULL DEFAULT 0,
             branch_phone_count integer NOT NULL DEFAULT 0,
@@ -74,6 +89,7 @@ def _create_profile_table(conn, name: str) -> None:
             ats text,
             leadership_count integer NOT NULL DEFAULT 0,
             techs text[] NOT NULL DEFAULT '{{}}',
+            verified_tools text[] NOT NULL DEFAULT '{{}}',
             compliance text[] NOT NULL DEFAULT '{{}}',
             countries text[] NOT NULL DEFAULT '{{}}',
             hiring_departments text[] NOT NULL DEFAULT '{{}}',
@@ -83,8 +99,11 @@ def _create_profile_table(conn, name: str) -> None:
 
 
 def _ensure_prereq_tables(conn) -> None:
-    from app.kb import gleif, hiring, people, register_link
+    from app.kb import classify, gleif, hiring, people, register_link, tech
 
+    conn.execute(classify.SCHEMA_SQL)
+    conn.execute(tech.SCHEMA_SQL)
+    tech.reclassify_txt_verifications(conn)
     conn.execute(register_link.SCHEMA_SQL)
     conn.execute(gleif.PARENT_SCHEMA_SQL)
     conn.execute(hiring.SCHEMA_SQL)
@@ -160,8 +179,12 @@ def refresh_company_profile(conn) -> dict[str, int]:
         ),
         tech_agg AS (
             SELECT domain,
-                   array_agg(DISTINCT tech ORDER BY tech) FILTER (WHERE source <> 'compliance') AS techs,
-                   array_agg(DISTINCT tech ORDER BY tech) FILTER (WHERE source = 'compliance') AS compliance
+                   array_agg(DISTINCT tech ORDER BY tech)
+                       FILTER (WHERE source NOT IN ('compliance', 'dns_txt_verified')) AS techs,
+                   array_agg(DISTINCT tech ORDER BY tech)
+                       FILTER (WHERE source = 'dns_txt_verified') AS verified_tools,
+                   array_agg(DISTINCT tech ORDER BY tech)
+                       FILTER (WHERE source = 'compliance') AS compliance
             FROM kb.company_tech
             GROUP BY domain
         ),
@@ -187,6 +210,18 @@ def refresh_company_profile(conn) -> dict[str, int]:
             FROM kb.usaspending_recipient
             WHERE domain IS NOT NULL
             GROUP BY domain
+        ),
+        usa_sub_agg AS (
+            SELECT p.domain, sum(u.total_obligated) AS sub_obligated
+            FROM kb.usaspending_recipient u
+            JOIN (
+                SELECT DISTINCT ON (recipient_uei) recipient_uei, domain
+                FROM kb.usaspending_recipient
+                WHERE domain IS NOT NULL
+                ORDER BY recipient_uei
+            ) p ON p.recipient_uei = u.parent_uei
+            WHERE u.domain IS NULL AND u.parent_uei IS NOT NULL
+            GROUP BY p.domain
         ),
         ppl_agg AS (
             SELECT domain, count(*)::int AS cnt
@@ -227,6 +262,18 @@ def refresh_company_profile(conn) -> dict[str, int]:
             lbl.tech_company,
             lbl.micro_sector,
             lbl.offering,
+            lbl.audience,
+            lbl.sector,
+            lbl.niche,
+            lbl.offers,
+            lbl.description,
+            lbl.serves,
+            lbl.clients,
+            lbl.partners,
+            lbl.locations,
+            lbl.certifications,
+            lbl.pricing,
+            lbl.staff,
             sp.symbol,
             sec.cik,
             sec.ticker,
@@ -251,6 +298,7 @@ def refresh_company_profile(conn) -> dict[str, int]:
             ukf.turnover,
             ukf.employees,
             usa.obligated,
+            usasub.sub_obligated,
             usa.awards,
             (coalesce(jsonb_array_length(hp.phones), 0) + coalesce(pga.pg_phones, 0))::int,
             coalesce(bra.branch_phone_count, 0),
@@ -261,6 +309,7 @@ def refresh_company_profile(conn) -> dict[str, int]:
             hir.ats,
             coalesce(ppl.cnt, 0),
             coalesce(ta.techs, '{{}}'::text[]),
+            coalesce(ta.verified_tools, '{{}}'::text[]),
             coalesce(ta.compliance, '{{}}'::text[]),
             coalesce(bra.countries, '{{}}'::text[]),
             coalesce(
@@ -279,6 +328,7 @@ def refresh_company_profile(conn) -> dict[str, int]:
                 'gleif_rr', CASE WHEN glp.lei IS NOT NULL THEN 'gleif_rr_2.1' END,
                 'india_cin', cin.link_method,
                 'usaspending', usa.link_method,
+                'usaspending_sub', CASE WHEN usasub.sub_obligated IS NOT NULL THEN 'parent_uei_phone' END,
                 'hiring', hir.ats,
                 'people', CASE WHEN ppl.cnt > 0 THEN 'kb.company_person' END
             ))
@@ -303,52 +353,68 @@ def refresh_company_profile(conn) -> dict[str, int]:
         LEFT JOIN br_agg bra USING (domain)
         LEFT JOIN pg_agg pga USING (domain)
         LEFT JOIN usa_agg usa USING (domain)
+        LEFT JOIN usa_sub_agg usasub USING (domain)
         LEFT JOIN kb.company_hiring hir USING (domain)
         LEFT JOIN ppl_agg ppl USING (domain)
     """.format(cols=", ".join(PROFILE_COLS))  # noqa: S608 - fixed static identifier tuple
 
     conn.execute(sql)
-    # Build GIN indexes on array columns and B-tree indexes on scalar columns after data load.
-    conn.execute("CREATE INDEX company_profile_techs_gin ON kb.company_profile_load USING GIN (techs)")
-    conn.execute("CREATE INDEX company_profile_comp_gin ON kb.company_profile_load USING GIN (compliance)")
-    conn.execute("CREATE INDEX company_profile_ctry_gin ON kb.company_profile_load USING GIN (countries)")
-    conn.execute("CREATE INDEX company_profile_hiring_gin ON kb.company_profile_load USING GIN (hiring_departments)")
-    conn.execute("CREATE INDEX company_profile_sic_idx ON kb.company_profile_load (sic)")
-    conn.execute("CREATE INDEX company_profile_size_idx ON kb.company_profile_load (size_band)")
-    conn.execute("CREATE INDEX company_profile_rev_idx ON kb.company_profile_load (annual_revenue DESC NULLS LAST)")
-    conn.execute("CREATE INDEX company_profile_ukna_idx ON kb.company_profile_load (uk_net_assets DESC NULLS LAST)")
-    conn.execute("CREATE INDEX company_profile_jobs_idx ON kb.company_profile_load (open_jobs DESC)")
-    conn.execute("CREATE INDEX company_profile_status_idx ON kb.company_profile_load (homepage_status, real_page)")
-    conn.execute("CREATE INDEX company_profile_parent_idx ON kb.company_profile_load (ultimate_parent_lei)")
+    # Build GIN and B-tree indexes under temporary _load names so the live table's indexes stay untouched
+    # until the atomic swap.
+    idx_specs = [
+        ("techs_gin", "USING GIN (techs)"),
+        ("vt_gin", "USING GIN (verified_tools)"),
+        ("comp_gin", "USING GIN (compliance)"),
+        ("ctry_gin", "USING GIN (countries)"),
+        ("hiring_gin", "USING GIN (hiring_departments)"),
+        ("sic_idx", "(sic)"),
+        ("size_idx", "(size_band)"),
+        ("aud_idx", "(audience)"),
+        ("rev_idx", "(annual_revenue DESC NULLS LAST)"),
+        ("ukna_idx", "(uk_net_assets DESC NULLS LAST)"),
+        ("jobs_idx", "(open_jobs DESC)"),
+        ("status_idx", "(homepage_status, real_page)"),
+        ("parent_idx", "(ultimate_parent_lei)"),
+    ]
+    for suffix, expr in idx_specs:
+        conn.execute(f"CREATE INDEX company_profile_load_{suffix} ON kb.company_profile_load {expr}")
 
     conn.execute("DROP TABLE IF EXISTS kb.company_profile")
     conn.execute("ALTER TABLE kb.company_profile_load RENAME TO company_profile")
+    for suffix, _expr in idx_specs:
+        conn.execute(f"ALTER INDEX kb.company_profile_load_{suffix} RENAME TO company_profile_{suffix}")
     conn.execute("ANALYZE kb.company_profile")
 
     row = conn.execute("""
         SELECT count(*),
                count(*) FILTER (WHERE homepage_found),
                count(*) FILTER (WHERE real_page IS FALSE),
+               count(*) FILTER (WHERE audience IS NOT NULL),
                count(*) FILTER (WHERE uk_company_number IS NOT NULL),
                count(*) FILTER (WHERE gleif_lei IS NOT NULL),
                count(*) FILTER (WHERE ultimate_parent_lei IS NOT NULL),
                count(*) FILTER (WHERE india_cin IS NOT NULL),
                count(*) FILTER (WHERE annual_revenue IS NOT NULL),
                count(*) FILTER (WHERE uk_net_assets IS NOT NULL),
-               count(*) FILTER (WHERE usaspending_obligated IS NOT NULL)
+               count(*) FILTER (WHERE usaspending_obligated IS NOT NULL),
+               count(*) FILTER (WHERE usaspending_subsidiary_obligated IS NOT NULL),
+               count(*) FILTER (WHERE cardinality(verified_tools) > 0)
         FROM kb.company_profile
     """).fetchone()
     return {
         "total": row[0],
         "homepage_found": row[1],
         "flagged_dead_or_parked": row[2],
-        "uk_linked": row[3],
-        "gleif_linked": row[4],
-        "gleif_with_ultimate_parent": row[5],
-        "india_cin_linked": row[6],
-        "sec_revenue": row[7],
-        "uk_net_assets": row[8],
-        "usaspending": row[9],
+        "audience": row[3],
+        "uk_linked": row[4],
+        "gleif_linked": row[5],
+        "gleif_with_ultimate_parent": row[6],
+        "india_cin_linked": row[7],
+        "sec_revenue": row[8],
+        "uk_net_assets": row[9],
+        "usaspending": row[10],
+        "usaspending_subsidiary": row[11],
+        "verified_tools": row[12],
         "seconds": round(time.monotonic() - t0, 1),
     }
 
@@ -427,6 +493,11 @@ def benchmark_queries(conn) -> list[tuple[str, int, float]]:
             "GLEIF subsidiaries rolled up by ultimate_parent_lei",
             "SELECT count(DISTINCT ultimate_parent_lei) FROM kb.company_profile "
             "WHERE ultimate_parent_lei IS NOT NULL",
+        ),
+        (
+            "B2B companies using HubSpot or Salesforce",
+            "SELECT count(*) FROM kb.company_profile "
+            "WHERE audience = 'b2b' AND techs && ARRAY['HubSpot','Salesforce']",
         ),
     ]
     out: list[tuple[str, int, float]] = []
