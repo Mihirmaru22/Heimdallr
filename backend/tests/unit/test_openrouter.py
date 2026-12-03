@@ -69,6 +69,8 @@ def test_only_zero_priced_free_models_count_as_free():
     assert is_free(FREE) and is_free(FREE_SMALL)
     assert not is_free(PAID) and not is_free(SNEAKY)
     assert not is_free({"id": "x:free"})  # no prices listed: not trusted
+    alias = {"id": "~recursive/flint-latest:free", "pricing": {"prompt": "0", "completion": "0"}}
+    assert not is_free(alias)  # a rolling alias replies as another model id and would trip the reply check
 
 
 async def test_uses_the_best_free_model_and_never_sends_a_fallback_list():
