@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     # Free web-search APIs, combined with SearXNG by app/search (empty key = that API is not used). Keenable's
     # keyless public endpoint is free but shared; keenable_enabled turns it on, keenable_use_key uses the key.
     keenable_enabled: bool = True
+    # Scored benchmark runs: Brahman leaves out earlier runs' proof (heimdallr_proof) and nothing is written back.
+    brahman_eval: bool = False
     keenable_api_key: SecretStr = SecretStr("")
     keenable_use_key: bool = False
     tavily_api_key: SecretStr = SecretStr("")

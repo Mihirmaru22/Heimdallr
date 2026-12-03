@@ -952,7 +952,7 @@ class CrawlRunner:
             if row.hint["uses_technology"] == "Confirmed":
                 self.site_proof.hint_confirmed.add(site)
         if row.hint:
-            self._hint_candidates(row, row.hint, candidates)
+            candidates = self._hint_candidates(row, row.hint, candidates)
         await self._proof_checks(doc, result, site, final, candidates)
         self._save_page(row.id, final, result, doc, candidates, hint=hint)
         self.save_facts()

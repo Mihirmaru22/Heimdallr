@@ -24,6 +24,9 @@ log = logging.getLogger("webdata.brahman")
 
 BRAHMAN_CONTENT_TYPE = "application/x-brahman-kb"
 PROVEN_SOURCES = {"heimdallr_proof", "dns_txt_verified"}
+VERDICT_RANK = {"Confirmed": 2, "Likely": 1}
+# Legacy write-back text: "Confirmed | case_study | quote (https://...)".
+LEGACY_PROOF = re.compile(r"^(Confirmed|Likely) \| (.*?) \| (.*) \((\S*)\)$", re.S)
 STOPWORDS = {"a", "an", "and", "the", "of", "for", "in", "on", "to", "with", "by", "company", "companies",
              "firm", "firms", "business", "businesses", "organization", "organizations", "organisation",
              "organisations", "sector", "industry", "provider", "providers", "maker", "makers"}
@@ -42,6 +45,31 @@ INDUSTRY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "healthcare": ("healthcare", "health care", "medical", "hospital"),
 }
 MAIN_MAILBOXES = ("info", "contact", "hello", "sales", "office", "enquiries", "inquiries", "support")
+
+
+def _eval_mode() -> bool:
+    """Scored benchmark runs: Brahman must not hand back earlier runs' proof, and runs must not write any."""
+    from app.config import get_settings
+
+    return bool(get_settings().brahman_eval)
+
+
+def _proof_record(verdict: str, url: str, quote: str, date: str, kind: str) -> str:
+    """What a heimdallr_proof row keeps: the verdict as judged and the live page that proved it."""
+    return json.dumps({"verdict": verdict, "url": url, "quote": quote[:600], "date": date[:10], "type": kind})
+
+
+def _parse_proof(text: str) -> dict[str, str]:
+    """A heimdallr_proof row's evidence, JSON (current) or the legacy pipe text; {} when unreadable."""
+    try:
+        data = json.loads(text or "")
+        if isinstance(data, dict):
+            return {k: str(v or "") for k, v in data.items()}
+    except ValueError:
+        pass
+    if m := LEGACY_PROOF.match((text or "").strip()):
+        return {"verdict": m[1], "type": m[2], "quote": m[3], "url": m[4], "date": ""}
+    return {}
 
 
 def _safe_connect():
@@ -243,13 +271,18 @@ def _query_brahman_sync(spec: ExtractionSpec) -> tuple[list[DiscoveryResult], li
                 text_clause, text_params = _build_text_filter(groups, text_expr)
                 order_industry = ""
                 order_params: list[Any] = []
+                eval_mode = _eval_mode()
+                if eval_mode:
+                    notes.append("brahman: eval mode, earlier runs' proof (heimdallr_proof) left out")
                 if text_clause:
                     # Prefer industry-matched companies, while also surfacing verified proofs cleanly.
-                    where.append(f"({text_clause} OR mt.tech_source = 'heimdallr_proof')")
+                    proof_or = "" if eval_mode else " OR mt.tech_source = 'heimdallr_proof'"
+                    where.append(f"({text_clause}{proof_or})")
                     params.extend(text_params)
                     order_industry = f"({text_clause})::int DESC, "
                     order_params.extend(text_params)
 
+                skip_proof = " AND ct.source <> 'heimdallr_proof'" if eval_mode else ""
                 sql = f"""
                     WITH matched_tech AS (
                         SELECT DISTINCT ON (ct.domain)
@@ -257,7 +290,7 @@ def _query_brahman_sync(spec: ExtractionSpec) -> tuple[list[DiscoveryResult], li
                                ct.detected_at::text AS detected_at,
                                {_proof_rank_sql()} AS proof_rank
                         FROM kb.company_tech ct
-                        WHERE lower(ct.tech) = ANY(%s) OR ct.tech ILIKE %s
+                        WHERE (lower(ct.tech) = ANY(%s) OR ct.tech ILIKE %s){skip_proof}
                         ORDER BY ct.domain, proof_rank ASC, ct.detected_at DESC NULLS LAST
                     )
                     SELECT {', '.join(select_cols)},
@@ -359,13 +392,23 @@ def _query_brahman_sync(spec: ExtractionSpec) -> tuple[list[DiscoveryResult], li
             tsrc = rec.get("tech_source") or ""
             tev = rec.get("tech_evidence") or ""
             exact_product = product is not None and (product.mentioned_in(rec["tech"]) or product.mentioned_in(tev))
-            if tsrc in PROVEN_SOURCES and (exact_product or tsrc == "heimdallr_proof"):
+            proof = _parse_proof(tev) if tsrc == "heimdallr_proof" else {}
+            if tsrc == "heimdallr_proof" and proof.get("verdict") == "Confirmed" and proof.get("url"):
+                # Served exactly as an earlier run judged it, citing the live page that proved it.
+                hint["uses_technology"] = "Confirmed"
+                hint["evidence"] = proof.get("quote") or f"{rec['tech']} (earlier Heimdallr run)"
+                hint["evidence_url"] = proof["url"]
+                hint["evidence_date"] = proof.get("date") or (rec.get("detected_at") or "")[:10] or None
+                hint["evidence_type"] = f"{proof.get('type') or 'proof'} (via Brahman)"
+                hint["_strength"] = 0.88
+                hint["_brahman_proof"] = True
+            elif tsrc == "dns_txt_verified" and exact_product:
                 hint["uses_technology"] = "Confirmed"
                 hint["evidence"] = tev or f"Brahman KB ({tsrc}): {rec['tech']}"
                 hint["evidence_url"] = f"brahman://kb.company_profile/{dom}"
                 hint["evidence_date"] = (rec.get("detected_at") or "")[:10] or None
                 hint["evidence_type"] = f"brahman ({tsrc})"
-                hint["_strength"] = 0.88 if tsrc == "heimdallr_proof" else 0.85
+                hint["_strength"] = 0.85
                 hint["_brahman_proof"] = True
             else:
                 hint["_brahman_tech_hint"] = f"{tsrc}:{rec['tech']}"
@@ -487,7 +530,7 @@ def write_back_job_findings(db, job_id, spec: ExtractionSpec) -> dict[str, int]:
         select(ExtractedRecord).where(ExtractedRecord.job_id == job_id, ExtractedRecord.excluded.is_(False))
     ).scalars().all()
 
-    tech_items: list[tuple[str, str, str, str]] = []
+    tech_items: list[tuple[str, str, str, str, str]] = []
     tech_name = (spec.discovery.technology or "").strip()
     for e in ev_rows:
         if e.verdict not in ("Confirmed", "Likely"):
@@ -498,8 +541,11 @@ def write_back_job_findings(db, job_id, spec: ExtractionSpec) -> dict[str, int]:
         t = (e.product or tech_name).strip()
         if not t:
             continue
-        ev_text = f"{e.verdict} | {e.source_type or 'proof'} | {(e.quote or '')[:300]} ({e.url})"
-        tech_items.append((dom, t, "heimdallr_verified", ev_text[:1000]))
+        if not e.url or e.url.startswith("brahman://"):
+            continue  # only proof read on a live page goes back
+        tech_items.append((dom, t, "heimdallr_verified", e.verdict,
+                           _proof_record(e.verdict, e.url, e.quote or "", e.evidence_date or "",
+                                         e.source_type or "proof")))
 
     # Also capture kept proof records whose proof came from live pages when Evidence row lacked website
     if tech_name:
@@ -510,11 +556,13 @@ def write_back_job_findings(db, job_id, spec: ExtractionSpec) -> dict[str, int]:
             if not dom:
                 continue
             ev_url = str(r.data.get("evidence_url") or "")
-            if ev_url.startswith("brahman://"):
+            if not ev_url or ev_url.startswith("brahman://"):
                 continue
-            ev_text = (f"{r.data.get('uses_technology')} | {r.data.get('evidence_type') or 'live'} | "
-                       f"{str(r.data.get('evidence') or '')[:300]} ({ev_url})")
-            tech_items.append((dom, tech_name, "heimdallr_verified", ev_text[:1000]))
+            verdict = str(r.data["uses_technology"])
+            tech_items.append((dom, tech_name, "heimdallr_verified", verdict,
+                               _proof_record(verdict, ev_url, str(r.data.get("evidence") or ""),
+                                             str(r.data.get("evidence_date") or ""),
+                                             str(r.data.get("evidence_type") or "live"))))
 
     # Live-crawled contact / info pages & homepages
     page_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
@@ -574,7 +622,13 @@ def write_back_job_findings(db, job_id, spec: ExtractionSpec) -> dict[str, int]:
         with conn:
             has_tech = conn.execute("SELECT to_regclass('kb.company_tech')").fetchone()[0]
             if tech_items and has_tech:
-                deduped = {(dom, t, "heimdallr_proof"): (cat, ev) for dom, t, cat, ev in tech_items}
+                # One row per company and product: the strongest verdict wins (Confirmed over Likely).
+                deduped: dict[tuple[str, str, str], tuple[str, str]] = {}
+                best: dict[tuple[str, str, str], int] = {}
+                for dom, t, cat, verdict, ev in tech_items:
+                    k = (dom, t, "heimdallr_proof")
+                    if VERDICT_RANK.get(verdict, 0) > best.get(k, -1):
+                        best[k], deduped[k] = VERDICT_RANK.get(verdict, 0), (cat, ev)
                 for (dom, t, src), (cat, ev) in deduped.items():
                     conn.execute(
                         """
