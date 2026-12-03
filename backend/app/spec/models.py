@@ -124,7 +124,7 @@ class CrawlSettings(BaseModel):
 
 class DiscoverySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    providers: list[Literal["seeds", "wikidata", "searxng", "sec_edgar", "gleif", "sec_filings",
+    providers: list[Literal["brahman", "seeds", "wikidata", "searxng", "sec_edgar", "gleif", "sec_filings",
                                 "vendor_archive", "case_studies", "news"]] = Field(
         default_factory=lambda: ["seeds"])
     industry: str | None = Field(default=None, max_length=100)

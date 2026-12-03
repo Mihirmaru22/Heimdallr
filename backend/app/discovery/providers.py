@@ -591,6 +591,7 @@ class SearxngProvider:
 
 
 def providers_for(spec: ExtractionSpec) -> list[DiscoveryProvider]:
+    from app.discovery.brahman import BrahmanProvider
     from app.discovery.case_studies import CaseStudiesProvider
     from app.discovery.gleif import GleifProvider
     from app.discovery.news import NewsProvider
@@ -598,7 +599,8 @@ def providers_for(spec: ExtractionSpec) -> list[DiscoveryProvider]:
     from app.discovery.sec_filings import SecFilingsProvider
     from app.discovery.vendor_archive import VendorArchiveProvider
 
-    registry: dict[str, DiscoveryProvider] = {"seeds": SeedProvider(), "wikidata": WikidataProvider(),
+    registry: dict[str, DiscoveryProvider] = {"brahman": BrahmanProvider(), "seeds": SeedProvider(),
+                                              "wikidata": WikidataProvider(),
                                               "searxng": SearxngProvider(), "sec_edgar": SecEdgarProvider(),
                                               "gleif": GleifProvider(), "sec_filings": SecFilingsProvider(),
                                               "case_studies": CaseStudiesProvider(),
