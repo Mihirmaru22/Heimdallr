@@ -821,6 +821,7 @@ def kb_homepages(limit: int | None, iso2: str | None, crawl: list[str] | None, c
             if own_fetch:
                 from concurrent.futures import ThreadPoolExecutor
 
+                from app.crawl.netguard import NoCookies
                 from app.kb.sitefetch import own_fetcher
 
                 # DNS lookups run in the default thread pool (about 14 threads); with many sites at a time
@@ -829,6 +830,8 @@ def kb_homepages(limit: int | None, iso2: str | None, crawl: list[str] | None, c
 
                 site_client = httpx.AsyncClient(  # short: one try per site, a slow site is recorded as slow
                     timeout=httpx.Timeout(10.0, connect=5.0),
+                    limits=httpx.Limits(max_connections=max(256, 2 * own_lanes), max_keepalive_connections=64),
+                    cookies=NoCookies(),
                     headers={"User-Agent": settings.user_agent}, follow_redirects=False)
                 fetch_own = own_fetcher(site_client, settings.user_agent, concurrency=own_lanes)
             watcher = asyncio.create_task(watch_loop())

@@ -19,9 +19,9 @@ SKIP_EXTENSIONS = (
 
 def normalize_url(url: str, base: str | None = None) -> str | None:
     """Absolute, lower-case host, no fragment, no default port, sorted query without trackers."""
-    if base:
-        url = urljoin(base, url.strip())
     try:
+        if base:
+            url = urljoin(base, url.strip())
         parts = urlsplit(url.strip())
         port = parts.port
     except ValueError:
