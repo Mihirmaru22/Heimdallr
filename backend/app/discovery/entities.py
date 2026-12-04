@@ -182,6 +182,7 @@ class EntityResolver:
         self.wd = WikidataProvider(client)
         self.problems: list[str] = []
         self._uk_register: bool | None = None  # kb.uk_company loaded? checked once per job
+        self._brahman_db: bool | None = None  # kb.pdl_company loaded? checked once per job
 
     async def resolve(self, company: str, website: str = "") -> Resolution:
         key = f"{' '.join(words(company))}|{registered_domain(website) if website else ''}"
@@ -189,7 +190,7 @@ class EntityResolver:
             return self.cache[key]
         candidates: list[Candidate] = []
         failed: list[str] = []
-        for source in (self._wikidata, self._gleif, self._sec, self._companies_house):
+        for source in (self._brahman, self._wikidata, self._gleif, self._sec, self._companies_house):
             for wait in (*self.retry_waits, None):
                 try:
                     candidates += await source(company)
@@ -294,6 +295,54 @@ class EntityResolver:
                 for number, name, town in rows if name_match(company, name)]
 
 
+    async def _brahman(self, company: str) -> list[Candidate]:
+        """Companies in our own database (PDL, profiled by Brahman) of the same name, each with its own website
+        and country. Wikidata once matched "Lupin" to a UK entry and dropped Lupin Ltd, the Indian drug maker,
+        from an India question (2026-12-04); with lupin.com and IN beside it, the registries disagree on the name
+        alone, and the company's website then settles it. Nothing when the database is not loaded."""
+        if self._brahman_db is False:
+            return []
+        name = search_name(company)
+        if len(name) < 2:
+            return []
+        try:
+            rows = await asyncio.to_thread(_brahman_rows, name, self._brahman_db is None)
+        except UKRegisterMissing:
+            self._brahman_db = False
+            return []
+        self._brahman_db = True
+        return [Candidate("brahman", domain, found, iso2 or "", website=f"https://{domain}/")
+                for domain, found, iso2 in rows if name_match(company, found)]
+
+
+def _brahman_rows(name: str, first: bool) -> list[tuple[str, str, str]]:
+    """(domain, name, iso2) of database companies whose name is this one, case aside; one row per domain."""
+    import psycopg
+
+    from app.kb.pdl import kb_dsn
+
+    try:
+        conn = psycopg.connect(kb_dsn(), connect_timeout=3)
+    except psycopg.OperationalError as exc:
+        if first:
+            raise UKRegisterMissing from exc
+        raise ValueError(f"company database not reachable ({type(exc).__name__})") from exc
+    try:
+        with conn, conn.cursor() as cur:
+            if first:
+                cur.execute("SELECT to_regclass('kb.pdl_company') IS NOT NULL")
+                if not cur.fetchone()[0]:
+                    raise UKRegisterMissing
+            cur.execute("SELECT DISTINCT ON (domain) domain, name, iso2 FROM kb.pdl_company "
+                        "WHERE lower(name) = lower(%s) AND domain IS NOT NULL AND coalesce(domain_rows, 1) <= 20 "
+                        "ORDER BY domain LIMIT 10", (name,))
+            return [(str(a), str(b), str(c or "")) for a, b, c in cur.fetchall()]
+    except psycopg.Error as exc:
+        if first:
+            raise UKRegisterMissing from exc
+        raise ValueError(f"company database lookup failed ({type(exc).__name__})") from exc
+
+
 class UKRegisterMissing(Exception):
     """kb.uk_company is not loaded (or the company database is not reachable): the source is simply absent."""
 
@@ -351,6 +400,8 @@ def _registry_source_url(res: Resolution) -> str:
         return f"https://api.gleif.org/api/v1/lei-records/{quote(ident, safe='')}"
     if registry == "sec" and ident.isdigit():
         return f"https://www.sec.gov/edgar/browse/?CIK={int(ident)}"
+    if registry == "brahman" and ident:
+        return f"brahman://kb.pdl_company/{ident}"
     if registry == "companies_house" and re.fullmatch(r"[A-Z0-9]{8}", ident):
         return f"https://find-and-update.company-information.service.gov.uk/company/{ident}"
     return ""

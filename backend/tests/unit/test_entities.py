@@ -256,3 +256,46 @@ async def test_wikidata_matches_any_p856_site_and_searches_past_non_business_noi
 
 async def _empty():
     return []
+
+
+async def test_brahman_puts_the_company_s_own_site_beside_a_same_name_registry_entry(monkeypatch):
+    """Wikidata's "Lupin" is a UK entry; the database knows lupin.com in India. On the name alone they disagree
+    (no country), and the company's website settles it for India."""
+    import app.discovery.entities as entities
+
+    def rows(name, first):
+        return [("lupin.com", "lupin", "IN")]
+
+    async def uk_lupin(_company):
+        return [Candidate("wikidata", "Q1", "Lupin", "GB", website="https://lupin.co.uk/")]
+
+    async def none(_company):
+        return []
+
+    monkeypatch.setattr(entities, "_brahman_rows", rows)
+    resolver = EntityResolver(httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
+                              gleif_gap=0)
+    resolver._wikidata = uk_lupin
+    resolver._gleif = resolver._sec = resolver._companies_house = none
+    by_name = await resolver.resolve("Lupin Limited")
+    assert by_name.country == ""  # one-word name, registries disagree: nothing settled on the name alone
+    by_site = await resolver.resolve("Lupin Limited", "https://www.lupin.com/")
+    assert by_site.country == "IN" and by_site.by == "registry: brahman" and "matched by website" in by_site.detail
+    assert entities.resolution_facts("Lupin", "lupin.com", by_site)[0]["source_url"] == "brahman://kb.pdl_company/lupin.com"
+
+
+async def test_no_company_database_is_no_source_not_a_failure(monkeypatch):
+    import app.discovery.entities as entities
+
+    def missing(name, first):
+        raise entities.UKRegisterMissing
+
+    async def none(_company):
+        return []
+
+    monkeypatch.setattr(entities, "_brahman_rows", missing)
+    resolver = EntityResolver(httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
+                              gleif_gap=0)
+    resolver._sec = resolver._wikidata = resolver._gleif = resolver._companies_house = none
+    res = await resolver.resolve("Widget Works Ltd")
+    assert res.country == "" and "lookup failed" not in res.detail and resolver._brahman_db is False
