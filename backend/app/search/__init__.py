@@ -41,6 +41,8 @@ TOP_UP_BELOW = 10  # the fallback engine is asked only when the others gave fewe
 # One job's searches, reused within that job only (never across jobs): a query asked twice in a run gets the
 # same answer, so which pages are read does not change mid-run. Set by the crawler for the length of a job.
 JOB_CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("search_job_cache", default=None)
+JOB_SEARCH_CALLS: contextvars.ContextVar[dict[str, dict[str, int]] | None] = contextvars.ContextVar(
+    "search_job_calls", default=None)
 
 
 class SearchError(Exception):
@@ -247,13 +249,20 @@ class SearchHub:
         self.calls[backend.name] = self.calls.get(backend.name, 0) + 1
         if backend.monthly_cap is not None:
             self.usage.add(backend.name)
+        job_calls = JOB_SEARCH_CALLS.get()
         try:
             hits = await backend.search(self.client, query, page)
         except BackendOff as exc:
+            if job_calls is not None:
+                c = job_calls.setdefault(backend.name, {"answered": 0, "failed": 0})
+                c["failed"] += 1
             self.problems[backend.name] = str(exc)
             log.warning("search backend %s switched off: %s", backend.name, exc)
             return []
         except (httpx.HTTPError, ValueError) as exc:
+            if job_calls is not None:
+                c = job_calls.setdefault(backend.name, {"answered": 0, "failed": 0})
+                c["failed"] += 1
             status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
             self._fails[backend.name] = self._fails.get(backend.name, 0) + 1
             if status == 429:
@@ -262,6 +271,9 @@ class SearchHub:
                 self.problems[backend.name] = f"failed {FAILS_BEFORE_OFF} times in a row ({type(exc).__name__})"
             return []
         self._fails[backend.name] = 0
+        if job_calls is not None:
+            c = job_calls.setdefault(backend.name, {"answered": 0, "failed": 0})
+            c["answered"] += 1
         return hits
 
     async def search(self, query: str, *, page: int = 1, kind: str = GENERAL) -> list[Hit]:
