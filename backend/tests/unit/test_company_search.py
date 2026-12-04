@@ -1,0 +1,115 @@
+"""Per-company search over Brahman's companies: "<company>" "<product>", read like case studies."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.discovery import company_search
+from app.discovery.company_search import CompanySearchProvider
+from app.discovery.providers import DiscoveryError, DiscoveryResult
+from app.spec.models import ExtractionSpec
+
+
+def _spec(**discovery):
+    return ExtractionSpec.model_validate({
+        "entity": "company",
+        "fields": [{"name": "company_name", "type": "string", "semantic": "company_name", "required": True},
+                   {"name": "website_url", "type": "url", "semantic": "website_url", "required": True}],
+        "discovery": {"providers": ["company_search"], "countries": ["IN"], "technology": "Veeva Vault",
+                      "industry": "pharma", **discovery},
+    })
+
+
+def _entry(name, site):
+    return DiscoveryResult(f"https://{site}/", "brahman",
+                           {"company_name": name, "website_url": f"https://{site}/", "country": "IN",
+                            "_source": f"brahman://kb.company_profile/{site}"},
+                           referrer=f"brahman://kb.company_profile/{site}")
+
+
+class FakeHub:
+    def __init__(self, answers):
+        self.answers, self.queries, self.problems = answers, [], {}
+
+    async def search(self, query, *, page=1, kind="general"):
+        self.queries.append((query, kind))
+        return [SimpleNamespace(url=u, title=t, snippet=s) for u, t, s in self.answers.get(query, [])]
+
+
+def _provider(monkeypatch, entries, answers, found):
+    monkeypatch.setattr(company_search, "brahman_candidates", lambda spec, limit: entries)
+    monkeypatch.setattr(company_search, "search_configured", lambda _url: True)
+    hub = FakeHub(answers)
+    p = CompanySearchProvider(searxng_url="http://searx")
+    p.hub = hub
+    p.fetch_page = lambda url: None
+
+    async def read_loop(client, product, d, pending, users):
+        p.pending_seen = list(pending)
+        for row in found:
+            users[row["company"].casefold()] = row
+        return "every candidate page was read"
+
+    monkeypatch.setattr(p, "_read_loop", read_loop)
+    return p, hub
+
+
+def _row(company, url):
+    return {"company": company, "verdict": "Confirmed", "strength": 0.9, "quote": f"{company} uses Veeva Vault.",
+            "url": url, "evidence_date": "2025-01-01", "source_type": "Vendor case study"}
+
+
+async def test_each_known_company_is_searched_with_the_product_and_delivered_with_brahman_s_website(monkeypatch):
+    entries = [_entry("Sun Pharmaceutical Industries", "sunpharma.com"), _entry("Cipla", "cipla.com")]
+    answers = {
+        '"Sun Pharmaceutical Industries" "Veeva Vault"': [
+            ("https://veeva.com/sun", "Sun Pharmaceutical Industries goes live on Veeva Vault", ""),
+            ("https://jobs.example.com/x", "Sun Pharmaceutical Industries careers", "no product here"),
+        ],
+        '"Cipla" "Veeva Vault"': [("https://news.example.com/other", "Lupin picks Veeva Vault", "")],
+    }
+    p, hub = _provider(monkeypatch, entries, answers,
+                       [_row("Sun Pharma Industries", "https://veeva.com/sun"),
+                        _row("Unasked Labs", "https://veeva.com/sun")])
+    results = await p.discover(_spec())
+    assert [q for q, _k in hub.queries] == list(answers)
+    assert all(k == "lookup" for _q, k in hub.queries)  # free uncapped engines only
+    assert p.pending_seen == ["https://veeva.com/sun"]  # only pages naming both the company and the product
+    assert len(results) == 1
+    hit = results[0]
+    assert hit.url == "https://sunpharma.com/" and hit.method == "company_search"
+    assert hit.hint["evidence_url"] == "https://veeva.com/sun" and hit.hint["country"] == "IN"
+    assert any(f["kind"] == "country" and f["by"] == "registry: brahman" for f in p.facts)
+
+
+async def test_no_industry_means_no_per_company_search(monkeypatch):
+    p, _hub = _provider(monkeypatch, [], {}, [])
+    with pytest.raises(DiscoveryError, match="industry"):
+        await p.discover(_spec(industry=None))
+
+
+def test_candidates_are_asked_of_brahman_without_the_technology(monkeypatch):
+    from app.discovery import brahman
+
+    seen = {}
+
+    def fake_query(spec):
+        seen["tech"], seen["limit"] = spec.discovery.technology, spec.discovery.max_results
+        return [], []
+
+    monkeypatch.setattr(brahman, "_query_brahman_sync", fake_query)
+    company_search.brahman_candidates(_spec(), 40)
+    assert seen == {"tech": None, "limit": 40}
+
+
+def test_planner_asks_known_companies_only_with_an_industry():
+    from types import SimpleNamespace as NS
+
+    from app.spec.planner import choose_providers
+
+    with_industry = NS(industry="pharma", countries=["IN"], region=None, keywords=[])
+    without = NS(industry=None, countries=["IN"], region=None, keywords=[])
+    assert choose_providers(with_industry, True)[:2] == ["brahman", "company_search"]
+    assert "company_search" not in choose_providers(without, True)

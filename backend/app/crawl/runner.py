@@ -84,14 +84,15 @@ REGISTRY_CONFIDENCE = {"company_name": 0.92, "website_url": 0.93, "founded_year"
 PROOF_KEYS = ("uses_technology", "evidence", "evidence_url", "evidence_date", "evidence_type")
 REGISTRY_METHODS = ("brahman", "wikidata", "sec_edgar", "gleif", "sec_filings")
 # Sources whose page named the company and the product together.
-PROOF_METHODS = ("vendor_archive", "case_studies", "news")
+PROOF_METHODS = ("vendor_archive", "case_studies", "news", "company_search")
 PROOF_NAME_CONFIDENCE = 0.96  # above a page's JSON-LD name (0.95)
 LEASE = timedelta(minutes=5)
 SOURCE_NAMES = {"brahman": "Brahman KB", "seeds": "your starting websites", "wikidata": "Wikidata",
                 "sec_edgar": "SEC EDGAR",
                 "gleif": "GLEIF", "searxng": "web search", "sec_filings": "SEC filings",
                 "case_studies": "case studies and customer stories", "news": "news articles (GDELT)",
-                "vendor_archive": "the maker's own customer stories and press releases"}
+                "vendor_archive": "the maker's own customer stories and press releases",
+                "company_search": "searches naming each known company with the product"}
 RECORDS_EVERY = 20.0  # seconds between refreshes of the records shown while the crawl is still running
 # A site whose homepage does not say where it is: this many of its own contact or about pages are read to find out.
 COUNTRY_PAGES = 3
@@ -961,7 +962,8 @@ class CrawlRunner:
         doc = parse_page(final, result.text)
         hint = row.hint or {}
         company = str(hint.get("company_name") or "")
-        if row.depth == 0 and row.method in ("searxng", "wikidata", "vendor_archive", "case_studies", "news"):
+        if row.depth == 0 and row.method in ("searxng", "wikidata", "vendor_archive", "case_studies", "news",
+                                                 "company_search"):
             reason, by = await self._homepage_reason(row, doc, site, final)
             if reason:
                 self.fact(site, company, "filter", "not met", reason, final, by)

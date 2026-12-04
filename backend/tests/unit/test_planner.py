@@ -148,7 +148,7 @@ async def test_a_form_with_a_product_gets_proof_sources_and_the_product_s_other_
     d = spec.discovery
     assert by == "form" and d.technology == "Guidewire" and d.industry == "insurance" and d.countries == ["US"]
     assert d.technology_aliases == ["Guidewire PolicyCenter", "Guidewire ClaimCenter"]
-    assert d.providers[:5] == PROOF
+    assert d.providers[:6] == ["brahman", "company_search", *PROOF[1:]]  # an industry: known companies asked about
     assert "uses_technology" in [f.name for f in spec.fields]
     assert any("written proof" in n for n in notes)
     # No model: the typed name alone, still a technology question.

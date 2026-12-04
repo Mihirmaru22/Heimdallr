@@ -593,6 +593,7 @@ class SearxngProvider:
 def providers_for(spec: ExtractionSpec) -> list[DiscoveryProvider]:
     from app.discovery.brahman import BrahmanProvider
     from app.discovery.case_studies import CaseStudiesProvider
+    from app.discovery.company_search import CompanySearchProvider
     from app.discovery.gleif import GleifProvider
     from app.discovery.news import NewsProvider
     from app.discovery.sec_edgar import SecEdgarProvider
@@ -604,6 +605,7 @@ def providers_for(spec: ExtractionSpec) -> list[DiscoveryProvider]:
                                               "searxng": SearxngProvider(), "sec_edgar": SecEdgarProvider(),
                                               "gleif": GleifProvider(), "sec_filings": SecFilingsProvider(),
                                               "case_studies": CaseStudiesProvider(),
+                                              "company_search": CompanySearchProvider(),
                                               "vendor_archive": VendorArchiveProvider(),
                                               "news": NewsProvider()}
     return [registry[name] for name in spec.discovery.providers if name in registry]
