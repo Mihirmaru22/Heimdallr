@@ -22,12 +22,15 @@ from app.discovery.providers import NOT_COMPANY_SITES, DiscoveryError, Discovery
 from app.discovery.websites import name_words, names_company
 from app.evidence.products import Product, product_for
 from app.search import LOOKUP, SearchError, SearchHub, search_configured
-from app.services.companies import name_key
+from app.services.companies import name_key, public_body_suffix
 from app.spec.models import ExtractionSpec
 
 log = logging.getLogger("webdata.company_search")
 
-CANDIDATES = 40  # companies asked about per job, biggest first
+# Companies asked about per job, biggest first. PDL's top band ("10001+") alone held 40+ Indian pharma companies,
+# so 40 cut the band off alphabetically (Zydus was 40th, 2026-12-04). One free search each; only pages whose title
+# or snippet names the company and the product are read, so most candidates cost no model call.
+CANDIDATES = 80
 HITS_PER_COMPANY = 2  # pages read per company at most: those whose title or snippet names it and the product
 
 
@@ -76,6 +79,8 @@ def pdl_candidates(spec: ExtractionSpec, limit: int) -> list[DiscoveryResult]:
         conn.close()
     out = []
     for domain, name, iso2, home in rows:
+        if public_body_suffix(f"https://{domain}/"):
+            continue  # a government body, not a company
         url = homepage(home or f"https://{domain}/") or f"https://{domain}/"
         ref = f"brahman://kb.pdl_company/{domain}"
         out.append(DiscoveryResult(url, "brahman", {"company_name": name, "website_url": url, "country": iso2,
