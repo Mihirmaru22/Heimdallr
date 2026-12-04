@@ -49,6 +49,8 @@ MIN_READ = 30
 QUIET = 40
 WINDOW = 80
 MAX_IN_WINDOW = 1
+READ_CONCURRENCY = 2
+WEBSITE_LOOKUP_CONCURRENCY = 5
 
 
 def finds_dried_up(read: int, finds: list[int]) -> bool:
@@ -189,6 +191,7 @@ class CaseStudiesProvider:
         self.deadline: float | None = None  # monotonic time the job's reading budget ends (set by the crawler)
         self.read = 0  # pages read
         self.unanswered: list[str] = []  # pages no free model answered, asked again at the end
+        self.defer_lookup: bool = False  # set by CrawlRunner to batch registries + WebsiteFinder after reading
 
     def _say(self, kind: str, message: str, url: str | None = None) -> None:
         if self.on_note is not None:
@@ -402,9 +405,7 @@ class CaseStudiesProvider:
             if self.yields is not None and get_settings().env != "test":
                 self.yields.save()  # this run's outcomes join the measured yields for the next runs
             self.notes.append(f"{self.name}: {len(urls)} candidate page(s); {self.read} read; stopped: {stop}")
-            finder = WebsiteFinder(client, self.searxng_url, self._text, hub=self.hub)
             results: list[DiscoveryResult] = []
-            seen: set[str] = set()
             deliverable = []
             for ev in sorted(users.values(), key=lambda e: -e["strength"]):
                 why = self._elsewhere(ev["company"])
@@ -414,12 +415,32 @@ class CaseStudiesProvider:
                     self._say("skipped", f"Not looking up {ev['company']}'s website: {why}")
                     continue
                 deliverable.append(ev)
-            # Check past the first max_results proof rows when earlier rows lack a website (e.g. headline names),
-            # stopping once we have queued max_results sites or checked 3x that cap.
-            for ev in deliverable[:max(d.max_results * 3, d.max_results)]:
+            if self.defer_lookup:
+                if elsewhere:
+                    self.notes.append(f"{self.name}: {elsewhere} customer(s) with proof are outside the countries "
+                                      "asked for; their websites were not looked up")
+                return []
+            finder = WebsiteFinder(client, self.searxng_url, self._text, hub=self.hub)
+            seen: set[str] = set()
+            sem = asyncio.Semaphore(WEBSITE_LOOKUP_CONCURRENCY)
+
+            async def lookup(ev: dict[str, Any]) -> tuple[dict[str, Any], str, str]:
+                async with sem:
+                    site, how = await finder.find(ev["company"], context=self.place, unverified_ok=True)
+                return ev, site, how
+
+            # Look past the first max_results proof rows when earlier rows get no website (e.g. headline names), a
+            # batch at a time, until max_results sites are found or 3x that cap was checked.
+            window = deliverable[:max(d.max_results * 3, d.max_results)]
+            looked: list[tuple[dict[str, Any], str, str]] = []
+            step = max(d.max_results, 1)
+            for start in range(0, len(window), step):
+                looked += await asyncio.gather(*(lookup(ev) for ev in window[start:start + step]))
+                if sum(1 for _ev, site, _how in looked if site) >= d.max_results:
+                    break
+            for ev, site, how in looked:
                 if len(results) >= d.max_results:
                     break
-                site, how = await finder.find(ev["company"], context=self.place, unverified_ok=True)
                 ev["website"] = site
                 self._say("search" if site else "skipped", f"Website of {ev['company']}: "
                           + (f"{site} ({how})" if site else f"none taken ({how})"), site or None)
@@ -532,49 +553,82 @@ class CaseStudiesProvider:
         seen_keys: set[str] = set()
         finds: list[int] = []  # pages read when a new deliverable company came in
         stop = "every candidate page was read"
-        while pending:
-            if self._over_budget():
-                stop = "the reading budget was reached"
-                break
-            if finds_dried_up(self.read, finds):
-                stop = (f"coverage: no new company that could be delivered in the last {QUIET} pages read, and at most "
-                        f"{MAX_IN_WINDOW} in the last {WINDOW}")
-                break
-            if self.judge.unavailable:
-                stop = f"no model to read pages ({self.judge.unavailable})"
-                self.notes.append(f"{self.name}: stopped reading pages ({self.judge.unavailable})")
-                break
-            pending.sort(key=lambda u: self.rank(u, product, d.countries))
-            url = pending.pop(0)
-            key, host = candidate_key(url), registered_domain(url) or ""
-            if key in seen_keys:
-                continue  # another address of a page already taken
-            seen_keys.add(key)
-            if failures[host] >= HOST_FAILURES:
-                self._unread(url, product, f"not read: {host} refused or gave no text {HOST_FAILURES} times")
-                pending += [c for c in await self._copies(url, product) if c not in pending]
-                continue
-            kept_rows, fetched = await self._read_one(url, product)
-            if fetched and self.yields is not None:
-                self.yields.record(page_kind(url, self.meta.get(url, ("", ""))[0]), bool(kept_rows))
-            if not fetched:
-                why = self.failure_of(url) if self.failure_of else ""
-                if not self.failure_of or why in HOST_REFUSALS:
-                    failures[host] += 1
-                pending += [c for c in await self._copies(url, product) if c not in pending]
-                continue
-            # Refusals count in a row: a site answering its pages is not refusing us. Two stray network errors among
-            # 340 PTC pages once passed over its Welbilt, HP and Polaris stories (2026-11-25).
-            failures[host] = 0
-            new = [r for r in kept_rows if r["company"].casefold() not in users]
-            for row in kept_rows:
-                k = row["company"].casefold()
-                if k not in users or row["strength"] > users[k]["strength"]:
-                    users[k] = row
-            deliverable = [r for r in new if await self._could_deliver(client, r, d)]
-            # Coverage is measured on companies the question could deliver: a company elsewhere does not answer it.
-            if deliverable:
-                finds.append(self.read)
+        stopped = False
+        active = 0
+        wake = asyncio.Event()
+
+        async def worker() -> None:
+            nonlocal stop, stopped, active
+            while not stopped:
+                if self._over_budget():
+                    stop, stopped = "the reading budget was reached", True
+                    wake.set()
+                    break
+                if finds_dried_up(self.read, finds):
+                    stop = (f"coverage: no new company that could be delivered in the last {QUIET} pages read, "
+                            f"and at most {MAX_IN_WINDOW} in the last {WINDOW}")
+                    stopped = True
+                    wake.set()
+                    break
+                if self.judge.unavailable:
+                    stop = f"no model to read pages ({self.judge.unavailable})"
+                    stopped = True
+                    self.notes.append(f"{self.name}: stopped reading pages ({self.judge.unavailable})")
+                    wake.set()
+                    break
+                if not pending:
+                    if active == 0:
+                        break
+                    wake.clear()
+                    await wake.wait()
+                    continue
+                pending.sort(key=lambda u: self.rank(u, product, d.countries))
+                url = pending.pop(0)
+                key, host = candidate_key(url), registered_domain(url) or ""
+                if key in seen_keys:
+                    continue  # another address of a page already taken
+                seen_keys.add(key)
+                if failures[host] >= HOST_FAILURES:
+                    self._unread(url, product, f"not read: {host} refused or gave no text {HOST_FAILURES} times")
+                    active += 1
+                    try:
+                        copies = await self._copies(url, product)
+                    finally:
+                        active -= 1
+                    pending.extend(c for c in copies if c not in pending)
+                    wake.set()
+                    continue
+                active += 1
+                try:
+                    kept_rows, fetched = await self._read_one(url, product)
+                finally:
+                    active -= 1
+                if fetched and self.yields is not None:
+                    self.yields.record(page_kind(url, self.meta.get(url, ("", ""))[0]), bool(kept_rows))
+                if not fetched:
+                    why = self.failure_of(url) if self.failure_of else ""
+                    if not self.failure_of or why in HOST_REFUSALS:
+                        failures[host] += 1
+                    active += 1
+                    try:
+                        copies = await self._copies(url, product)
+                    finally:
+                        active -= 1
+                    pending.extend(c for c in copies if c not in pending)
+                    wake.set()
+                    continue
+                failures[host] = 0
+                new = [r for r in kept_rows if r["company"].casefold() not in users]
+                for row in kept_rows:
+                    k = row["company"].casefold()
+                    if k not in users or row["strength"] > users[k]["strength"]:
+                        users[k] = row
+                # Fast in-memory country filter inside the loop; registry resolution runs batched afterward.
+                if any(not self._elsewhere(r["company"]) for r in new):
+                    finds.append(self.read)
+                wake.set()
+
+        await asyncio.gather(*(worker() for _ in range(READ_CONCURRENCY)))
         # Pages no free model answered are asked once more, now that the busy moment has likely passed.
         retry, self.unanswered = self.unanswered, []
         for url in retry:

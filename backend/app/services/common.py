@@ -92,6 +92,16 @@ def model_calls(job: CrawlJob) -> tuple[dict[str, dict[str, int]], dict[str, dic
         return {}, {}
 
 
+def _format_call_lines(prefix: str, counts: dict[str, dict[str, int]]) -> list[tuple[str, str]]:
+    def line(c: dict[str, int]) -> str:
+        a, f = c.get("answered", 0), c.get("failed", 0)
+        return f"total {a + f}: answered {a}, failed {f}"
+
+    total = {o: sum(c.get(o, 0) for c in counts.values()) for o in ("answered", "failed")}
+    return [(prefix, line(total))] + [(f"{prefix}: {name}", line(c)) for name, c in sorted(
+        counts.items(), key=lambda kv: -(kv[1].get("answered", 0) + kv[1].get("failed", 0)))]
+
+
 def model_call_lines(job: CrawlJob) -> list[tuple[str, str]]:
     """(label, "total N: answered A, failed F") for the whole job and each step, plan included."""
     calls, plan = model_calls(job)
@@ -100,11 +110,21 @@ def model_call_lines(job: CrawlJob) -> list[tuple[str, str]]:
         merged = steps.setdefault("plan", {"answered": 0, "failed": 0})
         for outcome in ("answered", "failed"):
             merged[outcome] = merged.get(outcome, 0) + counts.get(outcome, 0)
+    return _format_call_lines("model calls", steps)
 
-    def line(c: dict[str, int]) -> str:
-        a, f = c.get("answered", 0), c.get("failed", 0)
-        return f"total {a + f}: answered {a}, failed {f}"
 
-    total = {o: sum(c.get(o, 0) for c in steps.values()) for o in ("answered", "failed")}
-    return [("model calls", line(total))] + [(f"model calls: {step}", line(c)) for step, c in sorted(
-        steps.items(), key=lambda kv: -(kv[1].get("answered", 0) + kv[1].get("failed", 0)))]
+def search_calls(job: CrawlJob) -> dict[str, dict[str, int]]:
+    """The job's search calls per service, {"answered": n, "failed": n}, from stored counters."""
+    counters = job.counters or {}
+    out: dict[str, dict[str, int]] = {}
+    for key, n in counters.items():
+        scope, _, rest = key.partition(".")
+        if scope == "search_calls" and rest.count(".") == 1:
+            service, outcome = rest.split(".")
+            out.setdefault(service, {"answered": 0, "failed": 0})[outcome] = int(n)
+    return out
+
+
+def search_call_lines(job: CrawlJob) -> list[tuple[str, str]]:
+    """(label, "total N: answered A, failed F") for the whole job and each search service."""
+    return _format_call_lines("search calls", search_calls(job))
