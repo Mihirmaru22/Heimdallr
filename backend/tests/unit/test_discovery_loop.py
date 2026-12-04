@@ -58,11 +58,27 @@ def provider(results, pages):
 def test_the_reading_order_comes_from_the_pages_not_the_engines():
     p = CaseStudiesProvider(searxng_url="http://searx")
     product = product_for("Guidewire")
-    p.meta = {"https://b.example/x": ("Guidewire customer story", ""), "https://a.example/y": ("Other news", ""),
+    p.meta = {"https://b.example/x": ("Guidewire customer story", ""), "https://a.example/y": ("Other page", ""),
               "https://c.example/us": ("Guidewire in the US", "")}
     order = sorted(p.meta, key=lambda u: p.rank(u, product, ["US"]))
-    # A customer story first (its kind gives proof most often), then the page about the place, then the rest.
+    # A customer story first, then the page about the place within a kind, then the rest.
     assert order == ["https://b.example/x", "https://c.example/us", "https://a.example/y"]
+
+
+def test_country_bonus_breaks_ties_within_a_page_type_not_letting_news_beat_stories():
+    p = CaseStudiesProvider(searxng_url="http://searx")
+    product = product_for("Guidewire")
+    p.meta = {
+        "https://news-us.example/2025/update": ("Guidewire launches in the US", "New US office"),
+        "https://story-eu.example/case-study": ("Acme story", ""),
+        "https://news-plain.example/2025/update": ("Another press release", ""),
+    }
+    order = sorted(p.meta, key=lambda u: p.rank(u, product, ["US"]))
+    assert order == [
+        "https://story-eu.example/case-study",
+        "https://news-us.example/2025/update",
+        "https://news-plain.example/2025/update",
+    ]
 
 
 async def test_reading_stops_when_pages_stop_naming_new_companies_and_says_so():
