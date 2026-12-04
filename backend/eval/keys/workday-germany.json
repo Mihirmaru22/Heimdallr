@@ -1,0 +1,127 @@
+{
+  "question": "Companies in Germany that use Workday",
+  "notes": "Set 2 benchmark (roadmap item 11, 2026-12-04). Every row has a public Workday newsroom page naming it; German HQ per the page or the company's own registered seat. Built from Workday's own newsroom only, so it measures recall of maker-published customers; the 2017-2019 items are old.",
+  "benchmark_source": "Workday newsroom (de-de, en-gb), read 2026-12-04",
+  "must_include": [
+    {
+      "company": "Mercedes-Benz",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2023-05-04-Workday-erhaelt-Auftrag-fuer-die-HR-Systemlandschaft-von-Mercedes-Benz?asPDF=1",
+      "evidence": "hat sich für den zukünftigen Einsatz von Workday Human Capital Management (HCM) entschieden"
+    },
+    {
+      "company": "Software AG",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://en-gb.newsroom.workday.com/Software-AG-Chooses-Workday-Human-Capital-Management-for-HR-Transformation?asPDF=1",
+      "evidence": "has selected Workday Human Capital Management (HCM)"
+    },
+    {
+      "company": "Evonik",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/Europaweit-entscheiden-sich-Unternehmen-bei-der-Transformation-ihrer-Geschaeftsprozesse-fuer-die-Human-Capital-Management-Loesung-von-Workday?asPDF=1",
+      "evidence": "listed under: Organisationen, die sich vor kurzem für Workday HCM entschieden haben"
+    },
+    {
+      "company": "KION",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/Europaweit-entscheiden-sich-Unternehmen-bei-der-Transformation-ihrer-Geschaeftsprozesse-fuer-die-Human-Capital-Management-Loesung-von-Workday?asPDF=1",
+      "evidence": "Wir wollen mit Workday weltweit einheitliche HR-Prozesse schaffen"
+    },
+    {
+      "company": "Siemens Healthineers",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/Europaweit-entscheiden-sich-Unternehmen-bei-der-Transformation-ihrer-Geschaeftsprozesse-fuer-die-Human-Capital-Management-Loesung-von-Workday?asPDF=1",
+      "evidence": "listed under: Organisationen, die sich vor kurzem für Workday HCM entschieden haben"
+    },
+    {
+      "company": "DATEV",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/Europaweit-entscheiden-sich-Unternehmen-bei-der-Transformation-ihrer-Geschaeftsprozesse-fuer-die-Human-Capital-Management-Loesung-von-Workday?asPDF=1",
+      "evidence": "Mit dem Go Live von Workday im Juni dieses Jahres"
+    },
+    {
+      "company": "Borussia Dortmund",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "der renommierte deutsche Fußballverein Borussia Dortmund (BVB) ... für die Workday-Plattform entschieden"
+    },
+    {
+      "company": "Freudenberg",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "Zu den Kunden von Workday in DACH gehören Unternehmen wie CHT, Freudenberg, Mister Spex, PUMA"
+    },
+    {
+      "company": "PUMA",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "Zu den Kunden von Workday in DACH gehören ... PUMA"
+    },
+    {
+      "company": "Mister Spex",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "Zu den Kunden von Workday in DACH gehören ... Mister Spex"
+    },
+    {
+      "company": "N26",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "Zu den Kunden von Workday in DACH gehören ... N26"
+    },
+    {
+      "company": "CHT",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "Zu den Kunden von Workday in DACH gehören Unternehmen wie CHT"
+    },
+    {
+      "company": "Rhenus Logistics",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "named as a new FY24 Workday customer"
+    },
+    {
+      "company": "Röhlig Logistics",
+      "country": "Germany",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://de-de.newsroom.workday.com/2024-04-16-Workday-sieht-anhaltenden-Aufschwung-in-DACH,-da-Kunden-die-Leistung-verantwortungsvoller-KI-freisetzen-wollen?asPDF=1",
+      "evidence": "named as a new FY24 Workday customer"
+    }
+  ],
+  "must_exclude": [
+    {
+      "company": "Hammerer Aluminium Industries",
+      "why": "Austrian (named on the same DACH page)"
+    },
+    {
+      "company": "Ferring",
+      "why": "Swiss HQ"
+    },
+    {
+      "company": "Hamilton",
+      "why": "Swiss HQ"
+    },
+    {
+      "company": "XXXLutz",
+      "why": "Austrian HQ"
+    },
+    {
+      "company": "Workday",
+      "why": "The vendor itself"
+    }
+  ]
+}
