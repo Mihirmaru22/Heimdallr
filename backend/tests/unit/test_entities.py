@@ -128,6 +128,7 @@ def test_each_source_reading_pages_gets_an_equal_share_of_the_budget_left():
 
     assert reading_share(0.0, 3600.0, 2) == 1800.0  # case studies, then news: half each
     assert reading_share(600.0, 3600.0, 1) == 3600.0  # the last source gets all that is left, early finish included
+    assert reading_share(0.0, 3600.0, 2, cap=1 / 3) == 1200.0  # the maker's archive: never more than a third
     assert reading_share(4000.0, 3600.0, 1) == 4000.0  # past the deadline: no time
 
 
@@ -218,3 +219,40 @@ async def test_no_uk_register_loaded_is_no_source_not_a_failure(monkeypatch):
     resolver._sec = resolver._wikidata = resolver._gleif = none
     res = await resolver.resolve("Widget Works Ltd")
     assert res.country == "" and "lookup failed" not in res.detail and resolver._uk_register is False
+
+
+async def test_wikidata_matches_any_p856_site_and_searches_past_non_business_noise():
+    seen_limits = []
+
+    def handler(request):
+        if "wikidata" in request.url.host:
+            if request.url.params.get("action") == "wbsearchentities":
+                seen_limits.append(int(request.url.params["limit"]))
+                return httpx.Response(200, json={"search": [{"id": "Q22000919"}]})
+            return httpx.Response(200, json={"entities": {"Q22000919": {
+                "labels": {"en": {"value": "Deliveroo"}},
+                "claims": {"P17": [{"mainsnak": {"datavalue": {"value": {"id": "Q145"}}}}],
+                           "P452": [{"mainsnak": {"datavalue": {"value": {"id": "Q11190"}}}}],
+                           "P856": [
+                               {"mainsnak": {"datavalue": {"value": "https://deliveroo.it/it/"}}},
+                               {"mainsnak": {"datavalue": {"value": "https://deliveroo.co.uk/"}}},
+                           ]}}}})
+        return httpx.Response(200, json={"data": []})
+
+    resolver = EntityResolver(httpx.AsyncClient(transport=httpx.MockTransport(handler)), gleif_gap=0)
+    resolver._sec = resolver._companies_house = lambda _c: _empty()
+    res = await resolver.resolve("Deliveroo", "https://deliveroo.co.uk/")
+    assert res.country == "GB" and res.website == "https://deliveroo.co.uk/" and "matched by website" in res.detail
+    assert seen_limits == [25]
+
+    cands = [
+        Candidate("sec", "931015", "Polaris Inc.", "US"),
+        Candidate("companies_house", "15658392", "POLARIS CO. LTD", "GB"),
+        Candidate("wikidata", "Q1850587", "Polaris", "US", websites=["https://www.polaris.com/"]),
+    ]
+    polaris = settle("Polaris", "https://polaris.com/en-us", cands)
+    assert polaris.country == "US" and polaris.by == "registry: wikidata" and "matched by website" in polaris.detail
+
+
+async def _empty():
+    return []

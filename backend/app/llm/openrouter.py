@@ -124,7 +124,12 @@ def _seconds_to_midnight() -> int:
 
 def is_free(model: dict[str, Any]) -> bool:
     """A model may be used only when its id says :free and every price OpenRouter lists for it is zero."""
-    if not str(model.get("id", "")).endswith(":free"):
+    mid = str(model.get("id", ""))
+    if not mid.endswith(":free"):
+        return False
+    if mid.startswith("~"):
+        # A rolling alias ("~maker/model-latest:free") answers from whichever model it points at today, so the
+        # reply check below cannot tell it from a swapped model: one such reply switched all model use off.
         return False
     pricing = model.get("pricing") or {}
     if not pricing:

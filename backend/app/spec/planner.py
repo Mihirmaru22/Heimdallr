@@ -146,7 +146,8 @@ def spec_from_plan(plan: Plan, question: str, start_urls: list[str]) -> Extracti
     technology = bool(d.technology and plan.rows == "companies")
     if not base.crawl.start_urls:
         d.providers = choose_providers(d, technology)
-    if technology and any(p not in PROOF_SOURCES for p in d.providers):  # companies to check, not only proof
+    # companies to check, not only proof
+    if technology and any(p not in PROOF_SOURCES | {"seeds", "brahman"} for p in d.providers):
         d.max_results = min(d.max_results * CANDIDATES_PER_ROW, 300)
     crawl = base.crawl.model_copy(update={"max_pages": min(max(d.max_results * 8, 50), 2000)})
     if technology:
@@ -177,6 +178,8 @@ def choose_providers(d: Any, technology: bool) -> list[str]:
         providers[:0] = ["vendor_archive", "case_studies", "news"]
     if technology and covers_us(d):
         providers.insert(0, "sec_filings")  # companies whose own filings name it
+    if providers:
+        providers.insert(0, "brahman")  # database of record first, live sources fill what is missing
     return providers or ["seeds"]
 
 
@@ -191,6 +194,8 @@ def covers_us(d: Any) -> bool:
 def technology_notes(spec: ExtractionSpec) -> list[str]:
     d = spec.discovery
     sources = []
+    if "brahman" in d.providers:
+        sources.append("the Brahman company knowledge base")
     if "sec_filings" in d.providers:
         sources.append(f"US-listed companies' own SEC filings (last {d.evidence_years} years)")
     # Sites to check for proof: the person's own start URLs, or a list source. "seeds" alone with no start URLs
@@ -201,7 +206,7 @@ def technology_notes(spec: ExtractionSpec) -> list[str]:
         sources.append("vendor and partner case studies and customer stories found by web search")
     if "news" in d.providers:
         sources.append(f"news articles (GDELT, last {d.evidence_years} years)")
-    has_list = bool(spec.crawl.start_urls) or any(p not in PROOF_SOURCES | {"seeds"} for p in d.providers)
+    has_list = bool(spec.crawl.start_urls) or any(p not in PROOF_SOURCES | {"seeds", "brahman"} for p in d.providers)
     if not sources and not has_list:
         return [f"Nothing can be searched for companies using {d.technology} here yet: add an industry "
                 "(\"car makers\", \"pharma\") or the websites to check."]

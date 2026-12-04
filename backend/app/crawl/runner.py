@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import re
@@ -15,6 +16,7 @@ import time
 import uuid
 from datetime import timedelta
 from itertools import zip_longest
+from types import SimpleNamespace
 from typing import Any
 
 from selectolax.lexbor import LexborHTMLParser as HTMLParser
@@ -35,7 +37,7 @@ from app.crawl.urlnorm import (
     url_hash,
 )
 from app.db import session_scope, utcnow
-from app.discovery.providers import DiscoveryError, providers_for
+from app.discovery.providers import COUNTRY_QIDS, DiscoveryError, providers_for
 from app.discovery.relevance import (
     COUNTRY_UNKNOWN,
     IN_COUNTRY,
@@ -47,6 +49,7 @@ from app.discovery.relevance import (
     unreadable,
 )
 from app.discovery.sitecheck import SiteChecker
+from app.discovery.websites import WebsiteFinder, site_name
 from app.evidence.judge import proof_confidence
 from app.evidence.site import SiteProof
 from app.extract.deterministic import (
@@ -68,7 +71,7 @@ from app.models import (
     FetchedPage,
     UrlStatus,
 )
-from app.search import JOB_CACHE
+from app.search import JOB_CACHE, search_configured
 from app.services.companies import is_proof_source
 from app.services.state_machine import log_event
 from app.spec.models import ExtractionSpec, Semantic
@@ -79,12 +82,13 @@ log = logging.getLogger("webdata.crawl")
 REGISTRY_CONFIDENCE = {"company_name": 0.92, "website_url": 0.93, "founded_year": 0.85}
 # Proof columns: one piece of proof fills all of them, and the strongest piece wins (see proof_confidence).
 PROOF_KEYS = ("uses_technology", "evidence", "evidence_url", "evidence_date", "evidence_type")
-REGISTRY_METHODS = ("wikidata", "sec_edgar", "gleif", "sec_filings")
+REGISTRY_METHODS = ("brahman", "wikidata", "sec_edgar", "gleif", "sec_filings")
 # Sources whose page named the company and the product together.
 PROOF_METHODS = ("vendor_archive", "case_studies", "news")
 PROOF_NAME_CONFIDENCE = 0.96  # above a page's JSON-LD name (0.95)
 LEASE = timedelta(minutes=5)
-SOURCE_NAMES = {"seeds": "your starting websites", "wikidata": "Wikidata", "sec_edgar": "SEC EDGAR",
+SOURCE_NAMES = {"brahman": "Brahman KB", "seeds": "your starting websites", "wikidata": "Wikidata",
+                "sec_edgar": "SEC EDGAR",
                 "gleif": "GLEIF", "searxng": "web search", "sec_filings": "SEC filings",
                 "case_studies": "case studies and customer stories", "news": "news articles (GDELT)",
                 "vendor_archive": "the maker's own customer stories and press releases"}
@@ -141,10 +145,10 @@ def reading_order(providers: list) -> list:
     return sorted(providers, key=lambda p: bool(getattr(p, "open_ended", False)))
 
 
-def reading_share(now: float, deadline: float, readers_left: int) -> float:
+def reading_share(now: float, deadline: float, readers_left: int, cap: float = 1.0) -> float:
     """When the source whose turn it is must stop reading: an equal share of the budget left, among the sources
-    still to read (this one included)."""
-    return now + max(0.0, deadline - now) / max(1, readers_left)
+    still to read (this one included), and never more than `cap` of it."""
+    return now + max(0.0, deadline - now) * min(1 / max(1, readers_left), cap)
 
 
 class CrawlRunner:
@@ -178,9 +182,12 @@ class CrawlRunner:
             redis = aioredis.from_url(self.settings.redis_url)
         self.politeness = RedisPoliteness(redis, delay) if redis is not None else LocalPoliteness(delay)
         self.fetcher = Fetcher(self.client, self.politeness, resolver)
+        self.fetch_failures: dict[str, str] = {}  # address -> why a discovery source's fetch_page gave nothing
         # Pages a discovery source reads for proof may be PDFs (case studies often are); crawled pages stay HTML.
         self.doc_fetcher = Fetcher(self.client, self.politeness, resolver, allowed_types=DOCUMENT_TYPES)
         self.robots = RobotsCache(self.fetcher, self.settings.user_agent, self.settings.respect_robots)
+        self.fetcher.robots = self.robots
+        self.doc_fetcher.robots = self.robots
         self.allowed_sites: set[str] = set()
         self.denied: set[str] = set()
         self.sitemaps_done: set[str] = set()
@@ -297,10 +304,13 @@ class CrawlRunner:
                     provider.fetch_text = self.fetch_text
                 if hasattr(provider, "fetch_page"):
                     provider.fetch_page = self.fetch_page
+                if hasattr(provider, "failure_of"):
+                    provider.failure_of = self.failure_of
                 if hasattr(provider, "fetch_xml"):
                     provider.fetch_xml, provider.sitemaps_of = self.fetch_xml, self.sitemaps_of
                 if hasattr(provider, "deadline"):
-                    provider.deadline = reading_share(time.monotonic(), self.read_deadline, readers_left)
+                    provider.deadline = reading_share(time.monotonic(), self.read_deadline, readers_left,
+                                                      getattr(provider, "max_share", 1.0))
                     readers_left -= 1
                 if hasattr(provider, "resolver"):
                     provider.resolver = self.entity_resolver
@@ -321,9 +331,16 @@ class CrawlRunner:
         finally:
             flusher.cancel()
             JOB_CACHE.reset(cache_token)
-        # Take results from the sources in turn (Wikidata, SEC, web search, Wikidata...), so the first
-        # source cannot fill the whole budget on its own and every source contributes companies.
-        ordered = [r for group in zip_longest(*per_provider) for r in group if r is not None]
+        # Brahman (database of record) is read first; live sources round-robin into remaining slots
+        # (reserving up to 25% of max_results for live discovery when live providers returned results).
+        brahman_hits = [r for lst in per_provider for r in lst if r.method == "brahman"]
+        live_groups = [[r for r in lst if r.method != "brahman"] for lst in per_provider]
+        live_interleaved = [r for group in zip_longest(*live_groups) for r in group if r is not None]
+        if brahman_hits and live_interleaved:
+            cap = max(1, self.spec.discovery.max_results - max(5, self.spec.discovery.max_results // 4))
+            ordered = brahman_hits[:cap] + live_interleaved + brahman_hits[cap:]
+        else:
+            ordered = brahman_hits or live_interleaved
         for r in ordered:
             site = registered_domain(r.url)
             # One entry per website: the first source wins, and later sources only fill in hints
@@ -385,7 +402,20 @@ class CrawlRunner:
         if d.countries:
             for r in named:
                 name, site = str(r.hint["company_name"]), registered_domain(r.url) or ""
-                res = await resolver.resolve(name, r.url)
+                # A website search kept without reading its homepage is the name's most popular site, not proof of
+                # which organisation this is: it must not be the second signal that settles a registry match.
+                # "AUSA" from a PTC story (a Barcelona maker) took ausa.org that way, then the US army association's
+                # Wikidata entry "matched by website", and was delivered as a US company (2026-11-25).
+                verified = not r.hint.get("_website_unverified")
+                res = await resolver.resolve(name, r.url if verified else "")
+                short = site_name(name, site) if verified and not res.country else ""
+                if short:
+                    # A headline taken for the name ("EnerSys Speeds Time") matches no registry; the part of it that
+                    # is the company's own (read) website's name does, and is the company's name.
+                    retry = await resolver.resolve(short, r.url)
+                    if retry.country:
+                        name, res = short, retry
+                        r.hint["company_name"] = short
                 self.facts += resolution_facts(name, site, res)
                 if res.country:
                     settled += 1
@@ -395,20 +425,34 @@ class CrawlRunner:
             key = e["company"].casefold()
             if key not in best or e["strength"] > best[key]["strength"]:
                 best[key] = e
+        place = " ".join(COUNTRY_QIDS[c][1] for c in d.countries[:1] if c in COUNTRY_QIDS)
+        finder = (WebsiteFinder(self.client, self.settings.searxng_url, self.fetch_text)
+                  if search_configured(self.settings.searxng_url) else None)
         for e in best.values():
             res = await resolver.resolve(e["company"])
-            self.facts += resolution_facts(e["company"], registered_domain(res.website) if res.website else "",
-                                           res)
-            if not res.website:
+            verified_site = ""
+            if not res.country and not res.website and finder is not None:
+                # Ambiguous one-word names ("EnerSys", "SRAM", "HP") stay unconfirmed without a website: verify
+                # the homepage by reading it first, then re-resolve so the registry entity's website confirms it.
+                site, how = await finder.find(e["company"], context=place, unverified_ok=False)
+                if site:
+                    verified_site = site
+                    self.facts.append({"site": registered_domain(site), "company": e["company"],
+                                       "kind": "website", "value": site, "by": "web search", "detail": how,
+                                       "source_url": e["url"], "quote": ""})
+                    res = await resolver.resolve(e["company"], site)
+            target = res.website or verified_site
+            self.facts += resolution_facts(e["company"], registered_domain(target) if target else "", res)
+            if not target:
                 continue
-            hint = {"company_name": e["company"], "website_url": res.website, "uses_technology": e["verdict"],
+            hint = {"company_name": e["company"], "website_url": target, "uses_technology": e["verdict"],
                     "evidence": e["quote"], "evidence_url": e["url"], "evidence_date": e["date"],
                     "evidence_type": e["type"], "_source": e["url"], "_strength": e["strength"]}
             if res.country:
                 hint["country"], hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
-            added.append(DiscoveryResult(res.website, "case_studies", hint, referrer=e["url"]))
-            self.note("search", f"Website of {e['company']} from {res.by.removeprefix('registry: ')}: "
-                                f"{res.website}", res.website, source="registries")
+            added.append(DiscoveryResult(target, "case_studies", hint, referrer=e["url"]))
+            from_who = f" from {res.by.removeprefix('registry: ')}" if res.website else " (verified on homepage)"
+            self.note("search", f"Website of {e['company']}{from_who}: {target}", target, source="registries")
         self.save_facts()
         notes.append(f"registries: {settled} of {len(named)} named companies placed in a country; "
                      f"{len(added)} of {len(best)} proven companies without a website got one")
@@ -438,22 +482,34 @@ class CrawlRunner:
 
     async def fetch_page(self, url: str) -> PageDoc | None:
         """A page for a discovery source, fetched like any crawled page: robots.txt respected, network rules
-        checked. None when it cannot be read or has no text."""
+        checked. None when it cannot be read or has no text; failure_of(url) then says why."""
         got = await self._fetch_doc(url)
+        if got is not None and unreadable(got[1]):
+            self.fetch_failures[url] = "no_text"
         return None if got is None or unreadable(got[1]) else got[1]
+
+    def failure_of(self, url: str) -> str:
+        """Why the last fetch_page of this address gave nothing: a FetchError kind, "robots" or "no_text"."""
+        return self.fetch_failures.get(url, "")
 
     async def _fetch_doc(self, url: str) -> tuple[Any, PageDoc] | None:
         """(fetch result, parsed page) under robots.txt and the network rules; None when nothing was fetched."""
         try:
             decision = await self.robots.check(url)
             if not decision.allowed:
+                self.fetch_failures[url] = "robots"
                 return None
             result = await self.doc_fetcher.fetch(url)
+            if result.fetch_mode != "http":
+                via = "browser UA" if result.fetch_mode == "browser_ua" else "Keenable fetch.live"
+                self.note("read", f"Read {result.final_url} via {via}", result.final_url, fetch_mode=result.fetch_mode)
             return result, parse_page(normalize_url(result.final_url) or url, result.html())
-        except FetchError:
+        except FetchError as exc:
+            self.fetch_failures[url] = exc.kind
             return None
         except Exception as exc:  # noqa: BLE001 - one page that cannot be read or parsed is that page's problem
             log.warning("page %s could not be read: %s: %s", url, type(exc).__name__, str(exc)[:200])
+            self.fetch_failures[url] = "request"
             return None
 
     async def fetch_xml(self, url: str) -> str | None:
@@ -757,13 +813,80 @@ class CrawlRunner:
             await self._check_code(doc, result.headers, site, candidates)
             await self._check_job_boards(result.text, site, final, candidates)
 
+    def _hint_candidates(self, row: DiscoveredUrl, hint: dict[str, Any],
+                         candidates: dict[str, list[dict[str, Any]]] | None = None
+                         ) -> dict[str, list[dict[str, Any]]]:
+        """Inject discovery/Brahman hints into field candidates without overwriting existing list items."""
+        out: dict[str, list[dict[str, Any]]] = dict(candidates or {})
+        source = str(hint.get("_source") or "")
+        for key, value in hint.items():
+            if key.startswith("_") or value in (None, ""):
+                continue
+            if key in PROOF_KEYS and row.method == "brahman" and not hint.get("_brahman_proof"):
+                continue
+            if key == "website_url" and isinstance(value, str):
+                value = homepage(value)
+            if key in PROOF_KEYS:
+                confidence = proof_confidence(hint.get("uses_technology", ""), hint.get("_strength", 0))
+            elif row.method in REGISTRY_METHODS:
+                confidence = REGISTRY_CONFIDENCE.get(key, 0.85)
+            elif key == "company_name" and row.method in PROOF_METHODS:
+                confidence = PROOF_NAME_CONFIDENCE
+            else:
+                confidence = 0.7
+            src_url = source if source.startswith(("http://", "https://", "brahman://")) else None
+            for name in [f.name for f in self.spec.fields if key in (f.name, f.semantic.value)]:
+                out.setdefault(name, []).append({
+                    "value": value, "method": row.method, "confidence": confidence,
+                    "evidence": f"{row.method}: {source}", "source_url": src_url})
+        return out
+
+    def _try_serve_brahman(self, row: DiscoveredUrl, site: str) -> bool:
+        """Serve complete records directly from Brahman KB, crawling live only when fields or proof are missing."""
+        if row.depth != 0 or row.method != "brahman":
+            return False
+        hint = row.hint or {}
+        company = str(hint.get("company_name") or "")
+        probe_doc = SimpleNamespace(url=row.url, meta={}, links=[], jsonld=[], text="")
+        status, why = country_status(probe_doc, self.spec, "brahman", hint)
+        if status in (OUTSIDE_COUNTRY, COUNTRY_UNKNOWN):
+            return False
+        b_cands = self._hint_candidates(row, hint)
+        have_now = {n for n in self.wanted_fields if any(self._usable(n, c["value"]) for c in b_cands.get(n, []))}
+        missing_fields = self.wanted_fields - have_now
+        needs_live_proof = self.site_proof is not None and not hint.get("_brahman_proof")
+        if missing_fields or needs_live_proof:
+            return False
+        if status == IN_COUNTRY:
+            iso = (re.search(r"based in ([A-Z]{2})\b", why) or [None, ""])[1]
+            self.country_checks[status] = self.country_checks.get(status, 0) + 1
+            self.fact(site, company, "country", iso, why, row.url, country_source("brahman", hint, why))
+            hint = {**hint, "_country": why}
+        if company:
+            self.site_names.setdefault(site, company)
+        if self.site_proof is not None and hint.get("uses_technology") == "Confirmed":
+            self.site_proof.has_proof.add(site)
+            self.site_proof.hint_confirmed.add(site)
+        stub_result = SimpleNamespace(
+            status=200, content_type="application/x-brahman-kb", body=b"",
+            sha256=hashlib.sha256(f"brahman:{self.job_id}:{site}".encode()).hexdigest(),
+        )
+        stub_doc = SimpleNamespace(title=company, text=str(hint.get("description") or ""))
+        self._save_page(row.id, row.url, stub_result, stub_doc, b_cands, hint=hint)
+        self.save_facts()
+        self._site_complete(site, b_cands)
+        self.note("kept", f"Served {site} from Brahman KB (all details verified; skipped live crawl)",
+                  row.url, source="brahman")
+        return True
+
     def _save_page(self, url_id: uuid.UUID, final: str, result, doc: PageDoc,
                    candidates: dict[str, list[dict[str, Any]]], hint: dict[str, Any] | None = None) -> None:
         """The page and its candidates; with `hint`, its frontier row is marked fetched in the same transaction."""
         with session_scope(self.org_id) as db:
             db.add(FetchedPage(org_id=self.org_id, job_id=self.job_id, url_id=url_id, final_url=final,
                                http_status=result.status, content_type=result.content_type[:128],
-                               bytes=len(result.body), content_hash=result.sha256, title=doc.title[:1000],
+                               bytes=len(result.body), content_hash=result.sha256,
+                               fetch_mode=result.fetch_mode[:16], title=doc.title[:1000],
                                text_excerpt=doc.text[:2000], candidates=candidates))
             if hint is not None:
                 db.execute(update(DiscoveredUrl).where(DiscoveredUrl.id == url_id).values(
@@ -780,6 +903,8 @@ class CrawlRunner:
             return
         if self._site_page_count(site) >= self.spec.crawl.max_pages_per_site:
             self._finish(row.id, UrlStatus.skipped, "page budget for this site reached")
+            return
+        if self._try_serve_brahman(row, site):
             return
         decision = await self.robots.check(url)
         if not decision.allowed:
@@ -799,6 +924,8 @@ class CrawlRunner:
                           else "skipped", f"Could not read {url}: {exc}", url)
                 if exc.kind == "blocked":
                     self._finish(row.id, UrlStatus.blocked_policy, str(exc))
+                elif exc.kind == "robots":
+                    self._finish(row.id, UrlStatus.blocked_robots, str(exc))
                 elif exc.kind in ("content_type", "too_large"):
                     self._finish(row.id, UrlStatus.skipped, str(exc))
                 elif exc.kind in ("http_404", "http_410"):
@@ -811,6 +938,9 @@ class CrawlRunner:
                                  f"{exc.kind}: {exc}")
                 return
         final = normalize_url(result.final_url) or url
+        if result.fetch_mode != "http":
+            via = "browser UA" if result.fetch_mode == "browser_ua" else "Keenable fetch.live"
+            self.note("read", f"Read {final} via {via}", final, depth=row.depth, fetch_mode=result.fetch_mode)
         moved_to = registered_domain(final)
         if moved_to not in self.allowed_sites:
             if row.depth != 0:
@@ -873,31 +1003,8 @@ class CrawlRunner:
             self.site_proof.has_proof.add(site)  # its source brought proof (an SEC filing)
             if row.hint["uses_technology"] == "Confirmed":
                 self.site_proof.hint_confirmed.add(site)
-        if row.hint:  # values supplied by discovery (e.g. Wikidata) with their source
-            for key, value in row.hint.items():
-                if key.startswith("_"):
-                    continue
-                # A hint fills the field of that name, or any field using that extractor ("company_industry").
-                if key == "website_url" and isinstance(value, str):
-                    value = homepage(value)  # a registry pointing at an inner page names the site's root
-                if key in PROOF_KEYS:
-                    confidence = proof_confidence(row.hint.get("uses_technology", ""), row.hint.get("_strength", 0))
-                elif row.method in REGISTRY_METHODS:
-                    # A curated registry label beats what a page calls itself ("JNJ.com").
-                    confidence = REGISTRY_CONFIDENCE.get(key, 0.7)
-                elif key == "company_name" and row.method in PROOF_METHODS:
-                    # The name the proof gives ("Manolo Blahnik") is the company the row is about; a page's own
-                    # metadata gave "THE MANOLO BLAHNIK ARCHIVES", "foliosociety" and "TECNI" instead.
-                    confidence = PROOF_NAME_CONFIDENCE
-                else:
-                    confidence = 0.7
-                # The value came from the source (a Wikidata item, a list page), not from this page.
-                source = str(row.hint.get("_source") or "")
-                for name in [f.name for f in self.spec.fields if key in (f.name, f.semantic.value)]:
-                    candidates.setdefault(name, []).append({
-                        "value": value, "method": row.method, "confidence": confidence,
-                        "evidence": f"{row.method}: {source}",
-                        "source_url": source if source.startswith(("http://", "https://")) else None})
+        if row.hint:
+            candidates = self._hint_candidates(row, row.hint, candidates)
         await self._proof_checks(doc, result, site, final, candidates)
         self._save_page(row.id, final, result, doc, candidates, hint=hint)
         self.save_facts()

@@ -46,7 +46,7 @@ NOISE = re.compile(r"\b(inc|incorporated|ltd|limited|llc|llp|lp|plc|pvt|private|
 # exchange, number of employees, revenue, headquarters, legal form or parent organisation. "Lick" the observatory
 # has none of them; Lick the paint brand would.
 BUSINESS_PROPERTIES = ("P452", "P1278", "P414", "P1128", "P2139", "P159", "P1454", "P749")
-WIKIDATA_CANDIDATES = 7
+WIKIDATA_CANDIDATES = 25
 WIKIDATA_RETRY_WAIT = 5.0
 # A registry that times out or answers 5xx is asked again after these pauses (seconds): a busy moment lost GLEIF
 # matches for several companies in one run (NetSuite UK, 2026-10-29), and each became "country unconfirmed".
@@ -98,7 +98,14 @@ class Candidate:
     country: str  # ISO code, or ""
     place: str = ""
     website: str = ""
+    websites: list[str] = field(default_factory=list)
     how: str = ""  # website | exact | words
+
+    def __post_init__(self) -> None:
+        if self.website and self.website not in self.websites:
+            self.websites = [self.website, *self.websites]
+        elif not self.website and self.websites:
+            self.website = self.websites[0]
 
 
 @dataclass
@@ -125,11 +132,14 @@ def settle(company: str, website: str, candidates: list[Candidate]) -> Resolutio
     maker at ausa.com is not the US army association at ausa.org, 2026-10-30). And a one-word or acronym name
     matched by name alone, with no website to compare, settles nothing."""
     site = registered_domain(website) if website else ""
-    for c in candidates:
-        theirs = registered_domain(c.website) if c.website else ""
-        if site and theirs and theirs == site:
+    matched_site: dict[int, str] = {}
+    for idx, c in enumerate(candidates):
+        cand_urls = [u for u in c.websites if registered_domain(u)]
+        matching = next((u for u in cand_urls if registered_domain(u) == site), "") if site else ""
+        if matching:
             c.how = "website"
-        elif site and theirs:
+            matched_site[idx] = matching
+        elif site and cand_urls:
             c.how = ""  # the same name on another organisation's site: not this company
         else:
             c.how = name_match(company, c.name)
@@ -146,8 +156,14 @@ def settle(company: str, website: str, candidates: list[Candidate]) -> Resolutio
         if len(countries) > 1:
             return Resolution(detail=f"registries disagree on {company!r}: {names}", candidates=candidates)
         c = group[0]
-        sites = {registered_domain(x.website) for x in group if x.website}
-        return Resolution(country=c.country, website=homepage(c.website) if c.website and len(sites) == 1 else "",
+        matched_urls = [matched_site[i] for i, x in enumerate(candidates) if x in group and i in matched_site]
+        if matched_urls:
+            chosen = matched_urls[0]
+            sites = {registered_domain(chosen)}
+        else:
+            chosen = c.website
+            sites = {registered_domain(u) for x in group for u in x.websites if registered_domain(u)}
+        return Resolution(country=c.country, website=homepage(chosen) if chosen and len(sites) == 1 else "",
                           by=f"registry: {c.registry}",
                           detail=f"{c.name} ({c.registry} {c.ident}{', ' + c.place if c.place else ''}), "
                                  f"matched by {kind}"
@@ -226,8 +242,8 @@ class EntityResolver:
             aliases = [a.get("value", "") for a in (e.get("aliases") or {}).get("en", [])]
             name = next((n for n in [label, *aliases] if name_match(company, n)), label)
             country = next((QID_ISO[q] for q in self.wd._claim_ids(e, "P17") if q in QID_ISO), "")
-            site = next((u for u in (normalize_url(w) for w in self.wd._claim_ids(e, "P856")) if u), "")
-            out.append(Candidate("wikidata", qid, name, country, website=site))
+            sites = [u for u in (normalize_url(w) for w in self.wd._claim_ids(e, "P856")) if u]
+            out.append(Candidate("wikidata", qid, name, country, website=sites[0] if sites else "", websites=sites))
         return out
 
     async def _gleif(self, company: str) -> list[Candidate]:
