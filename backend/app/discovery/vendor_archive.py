@@ -28,8 +28,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.crawl.urlnorm import normalize_url, public_suffix, registered_domain
-from app.discovery.case_studies import CaseStudiesProvider
-from app.discovery.page_yield import page_kind
+from app.discovery.case_studies import CaseStudiesProvider, countries_named
+from app.discovery.page_yield import NON_STORY_HOSTS, page_kind
 from app.evidence.judge import makes_product
 from app.evidence.products import Product
 from app.search import EVIDENCE, SearchError, SearchHub
@@ -123,13 +123,52 @@ def page_key(url: str) -> str:
     return f"{parts.netloc.lower().removeprefix('www.')}{LOCALE.sub('', parts.path).rstrip('/').lower()}"
 
 
+def archive_tier(url: str, product: Product, title: str = "",
+                 hit: set[str] | frozenset[str] = frozenset(),
+                 country_hit_keys: set[str] | frozenset[str] = frozenset()) -> tuple[int, int]:
+    """Ranking tier within vendor_archive:
+    0: country-searched hits, slug product matches, or multi-product site-search story/news hits
+    1: product-site customer stories (sub=0) and newsroom/releases (sub=1), alternated per site
+    3: other pages (articles/guides) found by site search
+    4: other-product case studies (last)."""
+    kind = page_kind(url, title)
+    story = kind == "story"
+    searched = page_key(url) in hit
+    country_hit = page_key(url) in country_hit_keys
+    slug_named = names_product(url, product)
+    prod_site = product_site(url, product)
+    title_named = (not prod_site) and bool(title and product.mentioned_in(title))
+    if country_hit and (story or release(url, product)):
+        return (0, 0 if story else 1)
+    if (not prod_site) and searched and kind in ("story", "news"):
+        return (0, 2 if story else 4)
+    if story and (slug_named or title_named):
+        return (0, 3)
+    if slug_named or title_named:
+        return (0, 5)
+    if story and prod_site:
+        return (1, 0)
+    if release(url, product):
+        return (1, 1)
+    if searched:
+        return (3, 0)
+    return (4, 0)
+
+
 def choose(urls: list[str], product: Product, limit: int = MAX_CANDIDATES,
-           searched: list[str] | tuple[str, ...] = ()) -> list[str]:
-    """Pages worth reading, best first: pages a site search shows naming the product, stories whose address names
-    it, releases about it (see `release`), then the other stories (mostly about the maker's other products).
-    Within each, the shortest address of a page's language copies, in search or sitemap order."""
+           searched: list[str] | tuple[str, ...] = (),
+           titles: dict[str, str] | None = None,
+           country_hits: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """Pages worth reading, best first: country/slug/title product matches, then alternating product-site
+    stories and newsroom releases per site (so one large pile cannot starve the other), then searched
+    articles, then other-product case studies last."""
     best: dict[str, str] = {}
     hit = {page_key(u) for u in searched}
+    country_keys = {page_key(u) for u in country_hits}
+    key_titles: dict[str, str] = {}
+    for u, title in (titles or {}).items():
+        if title:
+            key_titles.setdefault(page_key(u), title)
     for url in [*searched, *urls]:
         key = page_key(url)
         if key not in hit and not keep(url, product):
@@ -137,13 +176,20 @@ def choose(urls: list[str], product: Product, limit: int = MAX_CANDIDATES,
         if key not in best or len(url) < len(best[key]):
             best[key] = url
     order = {u: i for i, u in enumerate(best.values())}
+    slots: dict[tuple[str, int], int] = {}
+    ranks: dict[str, tuple] = {}
+    for u in best.values():
+        title = (titles or {}).get(u) or key_titles.get(page_key(u), "")
+        tier, sub = archive_tier(u, product, title=title, hit=hit, country_hit_keys=country_keys)
+        if tier == 1:
+            site = registered_domain(u) or ""
+            slot = slots.get((site, sub), 0)
+            slots[(site, sub)] = slot + 1
+            ranks[u] = (1, slot, sub, order[u])
+        else:
+            ranks[u] = (tier, 0, sub, order[u])
 
-    def rank(u: str) -> tuple:
-        story, named = page_kind(u) == "story", names_product(u, product)
-        tier = 0 if page_key(u) in hit else 1 if story and named else 2 if named or release(u, product) else 3
-        return (tier, order[u])
-
-    return sorted(best.values(), key=rank)[:limit]
+    return sorted(best.values(), key=ranks.__getitem__)[:limit]
 
 
 class VendorArchiveProvider(CaseStudiesProvider):
@@ -185,8 +231,9 @@ class VendorArchiveProvider(CaseStudiesProvider):
                 site = registered_domain(url) if url else ""
                 if site and maker_site(site, product):
                     host = urlsplit(url).netloc.lower()
-                    seen[host] = seen.get(host, 0) + 1
                     seen.setdefault(f"www.{site}", 0)  # the maker's main site, even when search showed a subdomain
+                    if not host.removeprefix("www.").startswith(NON_STORY_HOSTS):
+                        seen[host] = seen.get(host, 0) + 1
         return for_countries(sorted(seen, key=lambda h: -seen[h]), self.countries)[:MAX_HOSTS]
 
     async def sitemap_pages(self, host: str, budget: int = MAX_SITEMAP_FILES) -> list[str]:
@@ -226,29 +273,56 @@ class VendorArchiveProvider(CaseStudiesProvider):
         return pages
 
     async def site_pages(self, host: str, product: Product) -> list[str]:
-        """Pages of a maker host that web search shows naming the product (`site:host "name"`). The sitemap lists
-        every page the maker published, mostly about its other products: of 331 PTC pages read once, 240 never
-        named Windchill (2026-11-25). Search engines index the text, so they know which pages name it."""
+        """Pages of a maker host that web search shows naming the product (asked country first, then general and
+        case study queries)."""
         if self.hub is None:
             return []
         names = sorted((n for n in product.names if len(n) > 4), key=len) or product.names
-        query = f'site:{host} "{names[0]}"'
+        queries: list[tuple[str, int, bool]] = []
+        if self.place:
+            queries.append((f'site:{host} "{names[0]}" "{self.place}"', 2, True))
+        queries += [(f'site:{host} "{names[0]}"', SITE_SEARCH_PAGES, False),
+                    (f'site:{host} "{names[0]}" "case study"', 2, False)]
+        country_hits: set[str] = getattr(self, "country_searched", set())
+        self.country_searched = country_hits
         out: list[str] = []
-        for page in range(1, SITE_SEARCH_PAGES + 1):
-            try:
-                hits = await self.hub.search(query, page=page, kind=EVIDENCE)
-            except SearchError:
-                break
-            new = 0
-            for h in hits:
-                url = normalize_url(h.url)
-                if url and urlsplit(url).netloc.lower() == host and url not in out \
-                        and page_kind(url, h.title) in SEARCHED_KINDS:
-                    out.append(url)
-                    new += 1
-            if not new:
-                break
+        for query, max_pages, is_country in queries:
+            for page in range(1, max_pages + 1):
+                try:
+                    hits = await self.hub.search(query, page=page, kind=EVIDENCE)
+                except SearchError:
+                    break
+                new = 0
+                for h in hits:
+                    url = normalize_url(h.url)
+                    if url and urlsplit(url).netloc.lower() == host \
+                            and page_kind(url) in SEARCHED_KINDS \
+                            and page_kind(url, h.title) in SEARCHED_KINDS:
+                        if is_country:
+                            country_hits.add(page_key(url))
+                        if h.title and not self.meta.get(url, ("", ""))[0]:
+                            self.meta[url] = (h.title or "", h.snippet or "")
+                        if url not in out:
+                            out.append(url)
+                            new += 1
+                if not new:
+                    break
         return out
+
+    def rank(self, url: str, product: Product, countries: list[str]) -> tuple:
+        """Preserve vendor_archive's reading tiers during _read_loop, preferring pages whose text or country-site
+        search matched the asked country within each tier."""
+        title, snippet = self.meta.get(url, ("", ""))
+        country_keys = getattr(self, "country_searched", frozenset())
+        tier, sub = archive_tier(
+            url, product, title=title,
+            hit=getattr(self, "searched_keys", frozenset()),
+            country_hit_keys=country_keys,
+        )
+        country_hit = page_key(url) in country_keys or bool(
+            countries and (countries_named(f"{title} {snippet}") & set(countries))
+        )
+        return (tier, -int(country_hit), 0 if tier == 1 else sub, self.order.get(url, len(self.order)))
 
     async def search(self, client: httpx.AsyncClient, product: Product) -> list[str]:
         """Candidate pages: the maker's stories and product releases from its sitemaps (no search for pages)."""
@@ -256,6 +330,7 @@ class VendorArchiveProvider(CaseStudiesProvider):
         if not self.hosts:
             self.notes.append(f"{self.name}: no site of {product.name}'s maker came up in web search")
             return []
+        self.country_searched = set()
         found: list[str] = []
         searched: list[str] = []
         budget = max(4, MAX_SITEMAP_FILES // len(self.hosts))  # each maker host gets its share of sitemap files
@@ -266,9 +341,14 @@ class VendorArchiveProvider(CaseStudiesProvider):
                                 f"{len(named)} naming {product.name}")
             found += pages
             searched += named
-        urls = [u for u in (normalize_url(p) for p in choose(found, product, searched=searched)) if u]
+        self.searched_keys = {page_key(u) for u in searched}
+        titles = {u: m[0] for u, m in self.meta.items() if m[0]}
+        by_key = {page_key(u): m for u, m in self.meta.items() if m[0]}
+        urls = [u for u in (normalize_url(p) for p in choose(
+            found, product, searched=searched, titles=titles, country_hits=self.country_searched,
+        )) if u]
         for url in urls:
-            self.meta.setdefault(url, ("", ""))
+            self.meta.setdefault(url, by_key.get(page_key(url), ("", "")))
             self.order.setdefault(url, len(self.order))
         self.notes.append(f"{self.name}: maker sites {', '.join(self.hosts)}; {self.files_read} sitemap file(s), "
                           f"{len(found)} page(s) listed, {len(searched)} named the product in a site search, "

@@ -241,21 +241,23 @@ class CaseStudiesProvider:
                 await asyncio.sleep(1.0 if get_settings().env != "test" and page < SEARCH_PAGES else 0)
         return urls
 
+    def _country_hit(self, url: str, text: str, countries: list[str]) -> bool:
+        if not countries:
+            return False
+        site = registered_domain(url) or ""
+        tlds = {CCTLD.get(c, c.lower()) for c in countries}
+        return bool(countries_named(text) & set(countries) or site.rsplit(".", 1)[-1] in tlds)
+
     def rank(self, url: str, product: Product, countries: list[str]) -> tuple:
         """A page's place in the reading order, from what search said about it: first by how often its kind of page
-        gives proof (measured: customer stories about half the time, service and product pages hardly ever; see
-        app.discovery.page_yield), then pages whose title, snippet or domain is about the place asked for, then
-        pages naming the product; within one score, the order search found them in, which a job keeps fixed.
-        Breaking ties by address instead read domains alphabetically and lost the engines' relevance (2026-10-29)."""
+        gives proof (measured: customer stories beat news; see app.discovery.page_yield), then country match as a
+        tie-breaker inside a page type, then pages naming the product, then search order."""
         title, snippet = self.meta.get(url, ("", ""))
         text = f"{title} {snippet}"
-        self.yields = self.yields or Yields()
-        score = 10 * self.yields.rate(page_kind(url, title)) + product.mentioned_in(text)
-        if countries:
-            site = registered_domain(url) or ""
-            tlds = {CCTLD.get(c, c.lower()) for c in countries}
-            score += 2 * bool(countries_named(text) & set(countries) or site.rsplit(".", 1)[-1] in tlds)
-        return (-score, self.order.get(url, len(self.order)))
+        self.yields = self.yields or Yields(provider=self.name)
+        rate = self.yields.rate(page_kind(url, title))
+        country_hit = self._country_hit(url, text, countries)
+        return (-rate, -int(country_hit), -int(bool(product.mentioned_in(text))), self.order.get(url, len(self.order)))
 
     def _repeated(self, url: str, sentences: list[str], product: Product | None = None) -> set[str]:
         """The page's product sentences already seen on another page of the same site in this job, and records
@@ -528,6 +530,7 @@ class CaseStudiesProvider:
         """Read candidates best first; reading stops when new companies the question could deliver stop arriving
         (finds_dried_up), or at the reading budget. Returns why it stopped. Pages left unread are listed on the
         Rejected sheet with that reason."""
+        self.yields = self.yields or Yields(provider=self.name)
         failures: Counter = Counter()
         seen_keys: set[str] = set()
         finds: list[int] = []  # pages read when a new deliverable company came in

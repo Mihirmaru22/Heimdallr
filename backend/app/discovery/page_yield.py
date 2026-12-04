@@ -13,32 +13,46 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.config import get_settings
 
 SEED = Path(__file__).with_name("page_yield_seed.json")
 KINDS = {
-    "story": r"case[-_ ]?stud|customer|success|stories|story|testimonial|reference|client",
+    "story": r"case[-_ ]?stud|customer|\bsuccess\b|stories|story|testimonial|reference|client",
     "jobs": r"\bjobs?\b|career|vacanc|hiring|stellenangebot",
     "news": r"/20\d\d/|\bnews\b|newsroom|press|release|announce",
     "article": r"\bblog\b|insight|article|resource|guide|learn|knowledge|webinar|event|podcast|whitepaper|ebook",
     "offer": r"service|solution|product|pricing|feature|module|partner|implementation|consult",
 }
+NON_STORY_HOSTS = ("docs.", "mylearn.", "learn.", "academy.", "training.", "support.", "help.", "community.",
+                   "forum.", "forums.", "developer.", "developers.")
+NON_STORY_PATH = re.compile(r"/(?:course|courses|learning[-_ ]path|training|certification|tutorial|tutorials|docs|"
+                            r"documentation|online[-_ ]help)/", re.I)
+OFFER_PATH = re.compile(r"/(?:products?|services?|pricing|features?)/", re.I)
 
 
 def page_kind(url: str, title: str = "") -> str:
-    """The kind of page, from its address's path and its search title; the first kind that matches, in KINDS
-    order (a customer story in a news section is a story)."""
-    path = url.split("://", 1)[-1].split("/", 1)[1] if "/" in url.split("://", 1)[-1] else ""
+    """The kind of page, from the main site's path and its search title; product/service/learning paths and
+    subdomains never count as customer stories."""
+    parts = urlsplit(url)
+    host = parts.netloc.lower().removeprefix("www.")
+    path = parts.path.lstrip("/")
+    if OFFER_PATH.search(f"/{path}"):
+        return "offer"
+    non_story = host.startswith(NON_STORY_HOSTS) or bool(NON_STORY_PATH.search(f"/{path}"))
     text = f"/{path.lower()} {title.lower()}".replace("-", " ").replace("_", " ")
-    return next((kind for kind, pattern in KINDS.items() if re.search(pattern, text)), "other")
+    kinds = ((kind, pattern) for kind, pattern in KINDS.items() if not (non_story and kind == "story"))
+    return next((kind for kind, pattern in kinds if re.search(pattern, text)), "other")
 
 
 class Yields:
-    """Pages read and pages with proof, per kind: the seed plus every run since."""
+    """Pages read and pages with proof, per kind and per provider: the seed plus every run since."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path if path is not None else Path(get_settings().data_dir) / "page_yield.json"
+    def __init__(self, path: Path | None = None, provider: str = "") -> None:
+        self.provider = provider
+        filename = f"page_yield_{provider}.json" if provider else "page_yield.json"
+        self.path = path if path is not None else Path(get_settings().data_dir) / filename
         self.counts = self._load()
         self.new: dict[str, dict[str, int]] = {}
 

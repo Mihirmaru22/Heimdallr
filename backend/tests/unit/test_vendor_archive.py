@@ -144,15 +144,64 @@ def test_another_countrys_regional_sitemaps_are_read_last():
     assert pages == ["https://www.oracle.com/uk/customers/acme/"]
 
 
-def test_releases_on_a_site_named_after_the_product_are_kept_even_when_the_address_does_not_name_it():
+def test_releases_on_product_site_follow_customer_stories_and_other_product_stories_rank_last():
     netsuite = product_for("Oracle NetSuite")
     uk = "https://www.netsuite.co.uk/portal/uk/"
     oliver = uk + "company/newsroom/oliver-bonas-sees-ns-as-the-perfect-fit-for-its-growth-journey.shtml"
     story = uk + "customer-testimonials/vivobarefoot-retail.shtml"
+    other = "https://www.oracle.com/customers/some-database-user/"
+    title_named = "https://www.oracle.com/customers/acme-corp/"
     assert keep(oliver, netsuite)
     # Only its news: a product page there is not a candidate, nor a maker's release about another product.
     assert not keep(uk + "products/erp.shtml", netsuite)
     assert not keep("https://www.oracle.com/news/announcement/oracle-database-23ai/", netsuite)
     assert not keep("https://investor.ptc.com/news-releases/news-release-details/ptc-reports-q3-results", WINDCHILL)
-    # Such releases rank with the releases that name the product, ahead of stories that do not.
-    assert choose([story, oliver], netsuite) == [oliver, story]
+    assert choose(
+        [other, oliver, story, title_named],
+        netsuite,
+        titles={title_named: "Acme runs Oracle NetSuite ERP"},
+    ) == [title_named, story, oliver, other]
+
+
+def test_maker_hosts_skips_docs_and_learning_subdomains_and_site_pages_queries_case_studies():
+    hub = FakeHub([
+        Hit("https://docs.ptc.com/en/windchill/help", "Windchill Docs", "", "fake"),
+        Hit("https://mylearn.ptc.com/course/windchill", "Windchill Learn", "", "fake"),
+        Hit("https://www.ptc.com/en/case-studies/hp-minimizes-complexity", "HP Windchill Case Study", "", "fake"),
+    ])
+    p = VendorArchiveProvider()
+    p.hub = hub
+    hosts = asyncio.run(p.maker_hosts(None, WINDCHILL))
+    assert "docs.ptc.com" not in hosts and "mylearn.ptc.com" not in hosts
+    assert "www.ptc.com" in hosts
+
+    found = asyncio.run(p.site_pages("www.ptc.com", WINDCHILL))
+    assert found == ["https://www.ptc.com/en/case-studies/hp-minimizes-complexity"]
+    assert 'site:www.ptc.com "Windchill" "case study"' in hub.queries
+    assert p.meta[found[0]][0] == "HP Windchill Case Study"
+    # VendorArchiveProvider.rank preserves named/story > product-site newsroom > other-product story order.
+    other = "https://www.ptc.com/en/case-studies/other-creo-story"
+    p.meta[other] = ("", "")
+    assert sorted([other, found[0]], key=lambda u: p.rank(u, WINDCHILL, ["US"])) == [found[0], other]
+
+    # Product-site customer stories and newsroom releases alternate 1:1 per site so neither pile starves the other.
+    uk_news = "https://www.netsuite.co.uk/portal/uk/company/newsroom/oliver-bonas.shtml"
+    uk_news2 = "https://www.netsuite.co.uk/portal/uk/company/newsroom/petshop.shtml"
+    uk_bloom = "https://www.netsuite.co.uk/portal/uk/company/newsroom/bloom-wild-turns-to-netsuite.shtml"
+    us_story = "https://www.netsuite.co.uk/portal/uk/customer-testimonials/reddit-inc-software.shtml"
+    us_story2 = "https://www.netsuite.co.uk/portal/uk/customer-testimonials/crumbl-cookies-food.shtml"
+    guide = "https://www.netsuite.com/portal/resource/articles/erp-guide.shtml"
+    crm = "https://www.netsuite.co.uk/portal/uk/products/crm.shtml"
+    assert choose([guide, us_story, us_story2, uk_news, uk_news2, uk_bloom],
+                  product_for("Oracle NetSuite"), searched=[guide]) == [
+        uk_bloom, us_story, uk_news, us_story2, uk_news2, guide,
+    ]
+    hub2 = FakeHub([
+        Hit(crm, "Customer Relationship Management | NetSuite", "", "fake"),
+        Hit(uk_news, "Oliver Bonas | NetSuite", "", "fake"),
+    ])
+    p2 = VendorArchiveProvider()
+    p2.hub, p2.place = hub2, "United Kingdom"
+    found2 = asyncio.run(p2.site_pages("www.netsuite.co.uk", product_for("Oracle NetSuite")))
+    assert found2 == [uk_news]
+    assert 'site:www.netsuite.co.uk "NetSuite" "United Kingdom"' in hub2.queries
