@@ -90,18 +90,36 @@ async def test_no_industry_means_no_per_company_search(monkeypatch):
         await p.discover(_spec(industry=None))
 
 
-def test_candidates_are_asked_of_brahman_without_the_technology(monkeypatch):
+def test_candidates_come_from_pdl_industry_and_size_topped_up_from_brahman(monkeypatch):
     from app.discovery import brahman
 
     seen = {}
 
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def close(self):
+            pass
+
+        def execute(self, sql, params):
+            seen["sql"], seen["params"] = sql, params
+            return SimpleNamespace(fetchall=lambda: [("sunpharma.com", "sun pharma", "IN", None)])
+
     def fake_query(spec):
         seen["tech"], seen["limit"] = spec.discovery.technology, spec.discovery.max_results
-        return [], []
+        return [_entry("Sun Pharma", "sunpharma.com"), _entry("Cipla", "cipla.com")], []
 
+    monkeypatch.setattr(brahman, "_safe_connect", lambda: Conn())
     monkeypatch.setattr(brahman, "_query_brahman_sync", fake_query)
-    company_search.brahman_candidates(_spec(), 40)
-    assert seen == {"tech": None, "limit": 40}
+    got = company_search.brahman_candidates(_spec(), 2)
+    assert [r.url for r in got] == ["https://sunpharma.com/", "https://cipla.com/"]  # no duplicate Sun
+    assert "pc.industry ILIKE" in seen["sql"] and "staff_floor DESC" in seen["sql"]
+    assert seen["params"][0] == ["IN"] and "%pharma%" in seen["params"]
+    assert seen["tech"] is None and seen["limit"] == 2  # Brahman's labels asked without the technology
 
 
 def test_planner_asks_known_companies_only_with_an_industry():

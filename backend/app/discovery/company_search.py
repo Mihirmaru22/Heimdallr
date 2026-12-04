@@ -10,12 +10,13 @@ the free uncapped engines (LOOKUP); pages are read and judged exactly like case 
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import httpx
 
 from app.config import get_settings
-from app.crawl.urlnorm import normalize_url, registered_domain
+from app.crawl.urlnorm import homepage, normalize_url, registered_domain
 from app.discovery.case_studies import CaseStudiesProvider
 from app.discovery.providers import NOT_COMPANY_SITES, DiscoveryError, DiscoveryResult
 from app.discovery.websites import name_words, names_company
@@ -24,17 +25,75 @@ from app.search import LOOKUP, SearchError, SearchHub, search_configured
 from app.services.companies import name_key
 from app.spec.models import ExtractionSpec
 
+log = logging.getLogger("webdata.company_search")
+
 CANDIDATES = 40  # companies asked about per job, biggest first
 HITS_PER_COMPANY = 2  # pages read per company at most: those whose title or snippet names it and the product
 
 
+# PDL's size band ("1001-5000", "10001+") as its lower bound, for ranking the biggest companies first.
+STAFF_FLOOR = "coalesce(nullif(regexp_replace(split_part(pc.size, '-', 1), '[^0-9]', '', 'g'), '')::int, 0)"
+
+
+def pdl_candidates(spec: ExtractionSpec, limit: int) -> list[DiscoveryResult]:
+    """The biggest companies of the question's countries whose PDL industry matches its industry.
+
+    Brahman's own labels miss the biggest names: Sun Pharma, Cipla, Lupin and Zydus have no sector or micro-sector
+    (their homepages refuse crawlers), and with no revenue for Indian companies the profile ranking fell back to
+    near-alphabetical order, so the top 40 "pharma" companies were hospitals, colleges and small firms (2026-12-04).
+    PDL's industry ("pharmaceuticals", "biotechnology") and staff band are filled for nearly every company."""
+    from app.discovery.brahman import _keyword_groups, _safe_connect, _target_countries
+
+    countries, groups = _target_countries(spec), _keyword_groups(spec)
+    if not countries or not groups:
+        return []
+    clause = " AND ".join("(" + " OR ".join("pc.industry ILIKE %s" for _ in g) + ")" for g in groups)
+    params: list[Any] = [countries, *[f"%{w}%" for g in groups for w in g], limit]
+    sql = f"""
+        WITH p AS (
+            SELECT DISTINCT ON (pc.domain) pc.domain, pc.name, pc.iso2, {STAFF_FLOOR} AS staff_floor
+            FROM kb.pdl_company pc
+            WHERE pc.iso2 = ANY(%s) AND pc.domain IS NOT NULL AND coalesce(pc.domain_rows, 1) <= 20 AND ({clause})
+            ORDER BY pc.domain, staff_floor DESC
+        )
+        SELECT p.domain, coalesce(cp.company_name, p.name), p.iso2, cp.homepage_url
+        FROM p LEFT JOIN kb.company_profile cp ON cp.domain = p.domain
+        ORDER BY p.staff_floor DESC, p.domain
+        LIMIT %s
+    """  # noqa: S608 - only placeholders are interpolated
+    try:
+        conn = _safe_connect()
+    except Exception as exc:  # noqa: BLE001 - no knowledge base: the live sources still run
+        log.info("company_search: knowledge base unavailable (%s)", exc)
+        return []
+    try:
+        with conn:
+            rows = conn.execute(sql, params).fetchall()
+    except Exception as exc:  # noqa: BLE001 - a table missing on this install
+        log.warning("company_search: PDL candidate query failed (%s)", exc)
+        return []
+    finally:
+        conn.close()
+    out = []
+    for domain, name, iso2, home in rows:
+        url = homepage(home or f"https://{domain}/") or f"https://{domain}/"
+        ref = f"brahman://kb.pdl_company/{domain}"
+        out.append(DiscoveryResult(url, "brahman", {"company_name": name, "website_url": url, "country": iso2,
+                                                    "_source": ref}, referrer=ref))
+    return out
+
+
 def brahman_candidates(spec: ExtractionSpec, limit: int) -> list[DiscoveryResult]:
-    """Brahman's companies for the question's countries and industry, whatever software they use."""
+    """Companies to ask about: the biggest by PDL industry and size, topped up from Brahman's own labels."""
     from app.discovery.brahman import _query_brahman_sync
 
-    d = spec.discovery.model_copy(update={"technology": None, "technology_aliases": [], "max_results": limit})
-    results, _notes = _query_brahman_sync(spec.model_copy(update={"discovery": d}))
-    return results
+    out = pdl_candidates(spec, limit)
+    if len(out) < limit:
+        d = spec.discovery.model_copy(update={"technology": None, "technology_aliases": [], "max_results": limit})
+        have = {registered_domain(r.url) for r in out}
+        extra, _notes = _query_brahman_sync(spec.model_copy(update={"discovery": d}))
+        out += [r for r in extra if registered_domain(r.url) not in have][:limit - len(out)]
+    return out
 
 
 def names_both(text: str, company: str, product: Product) -> bool:
