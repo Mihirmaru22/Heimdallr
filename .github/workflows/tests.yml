@@ -17,12 +17,10 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: webdata
-          POSTGRES_PASSWORD: webdata
-          POSTGRES_DB: webdata_test
+          POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U webdata" --health-interval 5s --health-timeout 5s --health-retries 10
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
         image: redis:7
         ports: ["6379:6379"]
@@ -32,6 +30,12 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
+      - name: App role without superuser (row-level security must apply to it, as in production)
+        run: |
+          psql -h localhost -U postgres -c "CREATE ROLE webdata LOGIN PASSWORD 'webdata' NOSUPERUSER NOBYPASSRLS"
+          psql -h localhost -U postgres -c "CREATE DATABASE webdata_test OWNER webdata"
+        env:
+          PGPASSWORD: postgres
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
