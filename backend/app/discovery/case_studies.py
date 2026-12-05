@@ -453,6 +453,9 @@ class CaseStudiesProvider:
             raise DiscoveryError(f"none of the {self.what} showed an organisation using {product.name}")
         return results
 
+    def dried_up(self, read: int, finds: list[int]) -> bool:
+        return finds_dried_up(read, finds)
+
     def _over_budget(self) -> bool:
         return self.deadline is not None and time.monotonic() > self.deadline
 
@@ -536,7 +539,7 @@ class CaseStudiesProvider:
             if self._over_budget():
                 stop = "the reading budget was reached"
                 break
-            if finds_dried_up(self.read, finds):
+            if self.dried_up(self.read, finds):
                 stop = (f"coverage: no new company that could be delivered in the last {QUIET} pages read, and at most "
                         f"{MAX_IN_WINDOW} in the last {WINDOW}")
                 break

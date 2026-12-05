@@ -178,13 +178,20 @@ def choose_providers(d: Any, technology: bool) -> list[str]:
         providers[:0] = ["vendor_archive", "case_studies", "news"]
     if technology and covers_us(d):
         providers.insert(0, "sec_filings")  # companies whose own filings name it
+    if technology and d.industry:
+        # Each company Brahman knows for the industry and place, searched by name with the product.
+        providers.insert(0, "company_search")
+    elif technology and d.countries:
+        # No industry named: after the other sources, the industries of the companies they proved choose which
+        # known companies of the place to ask about ("PTC Windchill in the US" -> machinery, automotive makers).
+        providers.append("company_search")
     if providers:
         providers.insert(0, "brahman")  # database of record first, live sources fill what is missing
     return providers or ["seeds"]
 
 
 # Sources that bring their own proof, not a list to check.
-PROOF_SOURCES = {"sec_filings", "vendor_archive", "case_studies", "news"}
+PROOF_SOURCES = {"sec_filings", "vendor_archive", "case_studies", "news", "company_search"}
 
 
 def covers_us(d: Any) -> bool:
@@ -202,6 +209,8 @@ def technology_notes(spec: ExtractionSpec) -> list[str]:
     # is nothing to search, and the notes must not promise otherwise.
     if "vendor_archive" in d.providers:
         sources.append("the product maker's own customer stories and press releases, listed from its sitemaps")
+    if "company_search" in d.providers:
+        sources.append("a search naming each company Brahman knows for the industry and place with the product")
     if "case_studies" in d.providers:
         sources.append("vendor and partner case studies and customer stories found by web search")
     if "news" in d.providers:
