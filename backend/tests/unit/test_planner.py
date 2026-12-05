@@ -37,8 +37,9 @@ async def test_a_technology_question_becomes_a_plan_with_its_filters():
     d = spec.discovery
     assert d.countries == ["US"] and d.technology == "Teamcenter"
     assert d.technology_aliases == ["Siemens Teamcenter"]
-    # No industry: a list of random US companies is not worth checking.
-    assert d.providers == PROOF
+    # No industry: a list of random US companies is not worth checking; known companies in the proven users'
+    # industries are asked about last.
+    assert d.providers == [*PROOF, "company_search"]
     assert any("Add an industry" in n for n in notes)
     assert spec.deduplication_keys == ["website_url"] and spec.record_scope == "site"
 
@@ -65,7 +66,7 @@ async def test_keywords_alone_never_bring_a_list_of_random_companies_to_a_techno
                          "keywords": ["SAP", "contact info"]})
     spec, _by, notes = await plan_spec("US companies that use SAP S/4HANA, with website and contact info", [],
                                        router)
-    assert spec.discovery.providers == PROOF
+    assert spec.discovery.providers == [*PROOF, "company_search"]
     assert any("Add an industry" in n for n in notes)
 
 

@@ -181,6 +181,10 @@ def choose_providers(d: Any, technology: bool) -> list[str]:
     if technology and d.industry:
         # Each company Brahman knows for the industry and place, searched by name with the product.
         providers.insert(0, "company_search")
+    elif technology and d.countries:
+        # No industry named: after the other sources, the industries of the companies they proved choose which
+        # known companies of the place to ask about ("PTC Windchill in the US" -> machinery, automotive makers).
+        providers.append("company_search")
     if providers:
         providers.insert(0, "brahman")  # database of record first, live sources fill what is missing
     return providers or ["seeds"]

@@ -84,10 +84,84 @@ async def test_each_known_company_is_searched_with_the_product_and_delivered_wit
     assert any(f["kind"] == "country" and f["by"] == "registry: brahman" for f in p.facts)
 
 
-async def test_no_industry_means_no_per_company_search(monkeypatch):
+async def test_no_industry_and_no_country_means_no_per_company_search(monkeypatch):
     p, _hub = _provider(monkeypatch, [], {}, [])
-    with pytest.raises(DiscoveryError, match="industry"):
+    with pytest.raises(DiscoveryError, match="industry or a country"):
+        await p.discover(_spec(industry=None, countries=[]))
+
+
+async def test_no_industry_learns_industries_and_size_from_companies_already_proven(monkeypatch):
+    seen = {}
+
+    def learned_profile(proven, countries):
+        seen["proven"], seen["countries"] = proven, countries
+        return ["apparel & fashion", "retail"], ["51-200", "201-500"]
+
+    def learned_candidates(spec, industries, sizes, limit, skip):
+        seen["industries"], seen["sizes"], seen["skip"] = industries, sizes, skip
+        return [_entry("Orlebar Brown", "orlebarbrown.com")]
+
+    monkeypatch.setattr(company_search, "learned_profile", learned_profile)
+    monkeypatch.setattr(company_search, "learned_candidates", learned_candidates)
+    p, hub = _provider(monkeypatch, [], {}, [])
+    p.proven = lambda: [("Manolo Blahnik", "https://www.manoloblahnik.com/"), ("Lick", "")]
+    with pytest.raises(DiscoveryError, match="none of the 1 known"):
+        await p.discover(_spec(industry=None, countries=["GB"], technology="NetSuite"))
+    assert seen["countries"] == ["GB"] and seen["skip"] == {"manoloblahnik.com"}
+    assert seen["industries"] == ["apparel & fashion", "retail"]
+    assert [q for q, _k in hub.queries] == ['"Orlebar Brown" "NetSuite"']
+    assert any("learned from 2 proven" in n for n in p.notes)
+
+
+async def test_no_industry_with_too_few_proven_companies_says_so(monkeypatch):
+    monkeypatch.setattr(company_search, "learned_profile", lambda proven, countries: ([], []))
+    p, _hub = _provider(monkeypatch, [], {}, [])
+    p.proven = lambda: [("Lick", "")]
+    with pytest.raises(DiscoveryError, match="too few"):
         await p.discover(_spec(industry=None))
+
+
+def test_proven_users_size_comes_first_then_neighbouring_bands_biggest_first():
+    key = company_search.size_order(["51-200"])
+    rows = [("10001+", 10001), ("201-500", 201), ("51-200", 51), ("1-10", 1), ("51-200", 120)]
+    assert sorted(rows, key=lambda r: key(*r)) == [("51-200", 120), ("51-200", 51), ("201-500", 201),
+                                                    ("1-10", 1), ("10001+", 10001)]
+
+
+def test_learned_profile_counts_each_proven_company_once_and_keeps_shared_industries(monkeypatch):
+    from app.discovery import brahman
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def close(self):
+            pass
+
+        def execute(self, sql, params):
+            return SimpleNamespace(fetchall=lambda: [
+                ("manoloblahnik.com", "manolo blahnik", "apparel & fashion", "201-500"),
+                ("orlebarbrown.com", "orlebar brown", "apparel & fashion", "51-200"),
+                ("lick.co.uk", "lick", "retail", "51-200")])
+
+    monkeypatch.setattr(brahman, "_safe_connect", lambda: Conn())
+    proven = [("Manolo Blahnik", "https://manoloblahnik.com/"), ("Manolo Blahnik Ltd", "https://manoloblahnik.com/"),
+              ("Orlebar Brown", ""), ("Lick", "https://lick.co.uk/")]
+    industries, sizes = company_search.learned_profile(proven, ["GB"])
+    assert industries == ["apparel & fashion"]  # retail has one proven company: not enough to ask a whole industry
+    assert sizes == ["51-200", "201-500"]
+    assert company_search.learned_profile(proven[:1], ["GB"]) == ([], [])  # one company teaches nothing
+
+
+async def test_a_company_pdl_lists_twice_is_searched_once(monkeypatch):
+    entries = [_entry("Lupin", "lupin.com"), _entry("Lupin Ltd", "lupinworld.com")]
+    p, hub = _provider(monkeypatch, entries, {}, [])
+    with pytest.raises(DiscoveryError):
+        await p.discover(_spec())
+    assert len(hub.queries) == 1
 
 
 def test_candidates_come_from_pdl_industry_and_size_topped_up_from_brahman(monkeypatch):
@@ -122,7 +196,7 @@ def test_candidates_come_from_pdl_industry_and_size_topped_up_from_brahman(monke
     assert seen["tech"] is None and seen["limit"] == 2  # Brahman's labels asked without the technology
 
 
-def test_planner_asks_known_companies_only_with_an_industry():
+def test_planner_asks_known_companies_first_with_an_industry_last_without():
     from types import SimpleNamespace as NS
 
     from app.spec.planner import choose_providers
@@ -130,7 +204,9 @@ def test_planner_asks_known_companies_only_with_an_industry():
     with_industry = NS(industry="pharma", countries=["IN"], region=None, keywords=[])
     without = NS(industry=None, countries=["IN"], region=None, keywords=[])
     assert choose_providers(with_industry, True)[:2] == ["brahman", "company_search"]
-    assert "company_search" not in choose_providers(without, True)
+    # No industry: asked about after the other sources, from the industries of the companies they proved.
+    assert choose_providers(without, True)[-1] == "company_search"
+    assert "company_search" not in choose_providers(NS(industry=None, countries=[], region=None, keywords=[]), True)
 
 
 def test_product_words_in_keywords_do_not_filter_companies():

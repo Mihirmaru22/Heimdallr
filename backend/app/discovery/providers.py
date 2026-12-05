@@ -608,4 +608,7 @@ def providers_for(spec: ExtractionSpec) -> list[DiscoveryProvider]:
                                               "company_search": CompanySearchProvider(),
                                               "vendor_archive": VendorArchiveProvider(),
                                               "news": NewsProvider()}
+    # With no industry, company_search learns which industries to ask about from what the other sources proved,
+    # so it reads after them.
+    registry["company_search"].open_ended = not spec.discovery.industry  # type: ignore[attr-defined]
     return [registry[name] for name in spec.discovery.providers if name in registry]
