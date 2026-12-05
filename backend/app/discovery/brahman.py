@@ -29,7 +29,10 @@ VERDICT_RANK = {"Confirmed": 2, "Likely": 1}
 LEGACY_PROOF = re.compile(r"^(Confirmed|Likely) \| (.*?) \| (.*) \((\S*)\)$", re.S)
 STOPWORDS = {"a", "an", "and", "the", "of", "for", "in", "on", "to", "with", "by", "company", "companies",
              "firm", "firms", "business", "businesses", "organization", "organizations", "organisation",
-             "organisations", "sector", "industry", "provider", "providers", "maker", "makers"}
+             "organisations", "sector", "industry", "provider", "providers", "maker", "makers",
+             # How a question says "uses the product": never a word a company's own profile or industry holds.
+             "use", "uses", "using", "used", "user", "users", "run", "runs", "running", "deploy", "deploys",
+             "deployed", "customer", "customers"}
 INDUSTRY_SYNONYMS: dict[str, tuple[str, ...]] = {
     "pharmaceutical": ("pharmaceutical", "pharma", "biopharma", "biotech", "life sciences"),
     "pharma": ("pharma", "pharmaceutical", "biopharma", "biotech"),
@@ -85,12 +88,20 @@ def _target_countries(spec: ExtractionSpec) -> list[str]:
     return []
 
 
-def _keyword_groups(spec: ExtractionSpec) -> list[list[str]]:
-    """Expand industry & keyword phrases into disjunctive token groups."""
+def _keyword_groups(spec: ExtractionSpec, industry_only: bool = False) -> list[list[str]]:
+    """Expand industry & keyword phrases into disjunctive token groups (every group must match).
+
+    The planner often copies the question's product into keywords ("uses Veeva Vault"); a company's profile or
+    industry never names its software, so those words ANDed in matched no company at all (2026-12-05: 0 of
+    kb.pdl_company's Indian pharma companies). Words of the technology and its aliases are left out."""
+    d = spec.discovery
     raw_terms = []
-    if spec.discovery.industry:
-        raw_terms.append(spec.discovery.industry)
-    raw_terms.extend(spec.discovery.keywords or [])
+    if d.industry:
+        raw_terms.append(d.industry)
+    if not (industry_only and d.industry):
+        raw_terms.extend(d.keywords or [])
+    tech_words = {t for name in [d.technology or "", *(d.technology_aliases or [])]
+                  for t in re.findall(r"[a-z0-9]+", name.lower())}
     groups: list[list[str]] = []
     for phrase in raw_terms:
         low = re.sub(r"\s+", " ", (phrase or "").strip().lower())
@@ -99,7 +110,8 @@ def _keyword_groups(spec: ExtractionSpec) -> list[list[str]]:
         if low in INDUSTRY_SYNONYMS:
             groups.append(list(INDUSTRY_SYNONYMS[low]))
             continue
-        tokens = [t for t in re.findall(r"[a-z0-9]+", low) if len(t) >= 3 and t not in STOPWORDS]
+        tokens = [t for t in re.findall(r"[a-z0-9]+", low)
+                  if len(t) >= 3 and t not in STOPWORDS and t not in tech_words]
         for tok in tokens:
             syns = INDUSTRY_SYNONYMS.get(tok)
             groups.append(list(syns) if syns else [tok])

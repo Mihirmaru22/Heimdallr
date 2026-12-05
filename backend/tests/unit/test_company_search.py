@@ -131,3 +131,15 @@ def test_planner_asks_known_companies_only_with_an_industry():
     without = NS(industry=None, countries=["IN"], region=None, keywords=[])
     assert choose_providers(with_industry, True)[:2] == ["brahman", "company_search"]
     assert "company_search" not in choose_providers(without, True)
+
+
+def test_product_words_in_keywords_do_not_filter_companies():
+    # The planner wrote keywords ["uses Veeva Vault"]; ANDed against PDL's industry they matched no company.
+    from app.discovery.brahman import _keyword_groups
+
+    spec = _spec(industry="pharmaceutical", keywords=["uses Veeva Vault"], technology="Veeva Vault")
+    assert _keyword_groups(spec) == [["pharmaceutical", "pharma", "biopharma", "biotech", "life sciences"]]
+    spec = _spec(industry="pharmaceutical", keywords=["generic drugs"], technology="Veeva Vault")
+    assert _keyword_groups(spec, industry_only=True) == [
+        ["pharmaceutical", "pharma", "biopharma", "biotech", "life sciences"]]
+    assert ["generic"] in _keyword_groups(spec)

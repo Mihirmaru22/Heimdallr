@@ -47,7 +47,8 @@ def pdl_candidates(spec: ExtractionSpec, limit: int) -> list[DiscoveryResult]:
     PDL's industry ("pharmaceuticals", "biotechnology") and staff band are filled for nearly every company."""
     from app.discovery.brahman import _keyword_groups, _safe_connect, _target_countries
 
-    countries, groups = _target_countries(spec), _keyword_groups(spec)
+    # PDL's industry field names only an industry, so the question's other keywords never match it.
+    countries, groups = _target_countries(spec), _keyword_groups(spec, industry_only=True)
     if not countries or not groups:
         return []
     clause = " AND ".join("(" + " OR ".join("pc.industry ILIKE %s" for _ in g) + ")" for g in groups)
