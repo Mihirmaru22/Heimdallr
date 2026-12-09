@@ -596,3 +596,26 @@ def test_resolve_entities_handles_homeless_evidence_and_scorecard_reports_quota_
     assert card["status"] == "quota-cut (invalid)"
     assert card["search calls"] == "total 13: answered 12, failed 1"
     assert card["search calls: keenable"] == "total 13: answered 12, failed 1"
+
+
+def test_a_page_saved_twice_keeps_the_first_save_and_does_not_fail_the_job(db_clean, crawl_env):
+    # A page whose reading outlasted its lease was read again by a second worker; its second save failed the
+    # job on fetched_pages_url_id_key (veeva-india on PR #41, 2026-12-08).
+    from types import SimpleNamespace
+
+    from app.crawl.runner import CrawlRunner
+
+    url = crawl_env["url"]
+    job_id, org_id = make_job([])
+    with session_scope(org_id) as db:
+        spec = ExtractionSpec.model_validate(db.get(ExtractionSchema, db.get(CrawlJob, job_id).schema_id).spec)
+    r = CrawlRunner(job_id, org_id, spec, resolver=crawl_env["resolver"])
+    r.add_urls([{"url": url("acme-security.test", "/"), "method": "seed"}])
+    r.busy_hosts = {}
+    row = r.claim_fair()
+    result = SimpleNamespace(status=200, content_type="text/html", body=b"x", sha256="0" * 64, fetch_mode="http")
+    r._save_page(row.id, row.url, result, SimpleNamespace(title="first", text="a"), {})
+    r._save_page(row.id, row.url, result, SimpleNamespace(title="second", text="b"), {})
+    with session_scope(org_id) as db:
+        pages = db.execute(select(FetchedPage).where(FetchedPage.url_id == row.id)).scalars().all()
+    assert [p.title for p in pages] == ["first"]

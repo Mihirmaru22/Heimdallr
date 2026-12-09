@@ -920,12 +920,18 @@ class CrawlRunner:
     def _save_page(self, url_id: uuid.UUID, final: str, result, doc: PageDoc,
                    candidates: dict[str, list[dict[str, Any]]], hint: dict[str, Any] | None = None) -> None:
         """The page and its candidates; with `hint`, its frontier row is marked fetched in the same transaction."""
+        # A page can be saved twice: a page whose reading outlasts its lease (model calls queued behind the
+        # free-model pace) is handed to a second worker, and a page read to check a site's country can also be
+        # queued in its own right. The first save stands; a second one used to fail the whole job on
+        # fetched_pages_url_id_key (veeva-india on PR #41, minovalife.com, 2026-12-08).
+        values = dict(org_id=self.org_id, job_id=self.job_id, url_id=url_id, final_url=final,
+                      http_status=result.status, content_type=result.content_type[:128],
+                      bytes=len(result.body), content_hash=result.sha256,
+                      fetch_mode=getattr(result, "fetch_mode", "")[:16], title=doc.title[:1000],
+                      text_excerpt=doc.text[:2000], candidates=candidates)
         with session_scope(self.org_id) as db:
-            db.add(FetchedPage(org_id=self.org_id, job_id=self.job_id, url_id=url_id, final_url=final,
-                               http_status=result.status, content_type=result.content_type[:128],
-                               bytes=len(result.body), content_hash=result.sha256,
-                               fetch_mode=result.fetch_mode[:16], title=doc.title[:1000],
-                               text_excerpt=doc.text[:2000], candidates=candidates))
+            db.execute(insert(FetchedPage).values(**values)
+                       .on_conflict_do_nothing(index_elements=[FetchedPage.url_id]))
             if hint is not None:
                 db.execute(update(DiscoveredUrl).where(DiscoveredUrl.id == url_id).values(
                     status=UrlStatus.fetched, status_reason=None, lease_until=None, hint=hint))
