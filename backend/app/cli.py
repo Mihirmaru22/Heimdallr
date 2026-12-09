@@ -86,6 +86,7 @@ async def google_check(router) -> None:
     """Which Google AI Studio models this key can call, which ones the app will use, and one tiny call to each."""
     from app.config import get_settings
     from app.llm.google import GoogleUnavailable, allowed, limits_for
+    from app.llm.openrouter import MIN_TOKENS
 
     s = get_settings()
     google = await router._google()
@@ -103,7 +104,7 @@ async def google_check(router) -> None:
         google.models, keep = [m], google.models
         try:
             text, model, *_ = await google.chat([{"role": "user", "content": "Reply with the single word: ready"}],
-                                                json_mode=False, max_tokens=50, temperature=0.0, avoid=None,
+                                                json_mode=False, max_tokens=MIN_TOKENS, temperature=0.0, avoid=None,
                                                 step="other", scope="", count_step=lambda *a: None)
             print(f"  {model} answered: {text.strip()[:40]!r} ({google.state.used_today(m)} used today)")
         except GoogleUnavailable as exc:
