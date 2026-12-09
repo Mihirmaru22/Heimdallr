@@ -364,6 +364,7 @@ class OpenRouter:
         limit = FREE_DAILY if data.get("is_free_tier", True) else FUNDED_DAILY
         self._state().set_daily_limit(limit)
         return {"is_free_tier": data.get("is_free_tier"), "daily_free_requests": limit,
+                "free_model_daily_requests": data.get("free_model_daily_requests") or {},
                 "rate_limit": data.get("rate_limit")}
 
     async def status(self) -> dict[str, Any]:
@@ -516,3 +517,22 @@ class OpenRouter:
     async def aclose(self) -> None:
         if self.client is not None:
             await self.client.aclose()
+
+
+def check_daily_quota(api_key: str | None = None, min_remaining: int = 550,
+                      client: httpx.Client | None = None) -> tuple[bool, dict[str, Any]]:
+    """Query OpenRouter GET /api/v1/key for remaining daily free-model calls before starting a benchmark run."""
+    key = (api_key if api_key is not None else get_settings().openrouter_api_key.get_secret_value()).strip()
+    if not key:
+        return False, {"error": "no OpenRouter key configured", "remaining": 0}
+    own = client is None
+    c = client or httpx.Client(timeout=15)
+    try:
+        resp = c.get(f"{API}/key", headers={"Authorization": f"Bearer {key}"})
+        resp.raise_for_status()
+        daily = resp.json().get("data", {}).get("free_model_daily_requests") or {}
+        remaining = int(daily.get("remaining", 0))
+        return remaining >= min_remaining, dict(daily)
+    finally:
+        if own:
+            c.close()

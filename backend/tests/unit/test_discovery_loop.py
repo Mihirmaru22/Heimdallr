@@ -1,6 +1,7 @@
 """Discovery over proof pages: a fixed reading order, rules before the model, a country check before reading,
 a coverage stop. No company gets a proof search of its own."""
 
+import asyncio
 import json
 
 import httpx
@@ -167,11 +168,11 @@ async def test_a_page_s_own_sentence_settles_it_and_the_model_reads_a_page_once_
 
 
 async def test_a_page_about_a_company_known_to_be_elsewhere_is_not_given_to_the_model():
-    from app.discovery.entities import Resolution
-
     class Registry:
+        calls = 0
+
         async def resolve(self, company, website=""):
-            return Resolution(country="AU", by="registry: wikidata", detail=f"{company} (wikidata Q1)")
+            Registry.calls += 1
 
     class Counting(Reader):
         calls = 0
@@ -182,20 +183,19 @@ async def test_a_page_about_a_company_known_to_be_elsewhere_is_not_given_to_the_
 
     unclear = ("<html><head><title>Acme on Guidewire</title></head><body><p>Guidewire ClaimCenter powers the "
                "claims desk at Acme.</p></body></html>")
-    pages = {"https://news.example/acme": story("Acme"), "https://vendor.example/acme-on-guidewire": unclear}
+    pages = {"https://vendor.example/acme-on-guidewire": unclear}
     p = provider(lambda q: [], pages)
     p.judge = Judge(Counting())
     p.resolver = Registry()
-    p.meta = {"https://news.example/acme": ("Acme selects Guidewire", ""),
-              "https://vendor.example/acme-on-guidewire": ("Acme on Guidewire", "")}
+    p.meta = {"https://vendor.example/acme-on-guidewire": ("Acme on Guidewire", "")}
     p.countries = ["US"]
+    # A company placed outside the asked countries by proof facts is skipped without calling registries or the model.
+    p.facts.append({"site": "", "company": "Acme", "kind": "country", "value": "AU", "by": "proof: news",
+                    "detail": "Sydney", "source_url": "https://news.example/acme", "quote": ""})
     users = {}
     await p._read_loop(p.client, product_for("Guidewire"), spec().discovery,
-                       ["https://news.example/acme", "https://vendor.example/acme-on-guidewire"], users)
-    # The first page's own sentence named Acme (no model); the registry places it in AU, so the second page, about
-    # Acme, is not read by the model.
-    assert "acme" in users and Counting.calls == 0
-    assert any(f["kind"] == "country" and f["value"] == "AU" for f in p.facts)
+                       ["https://vendor.example/acme-on-guidewire"], users)
+    assert Counting.calls == 0 and Registry.calls == 0
     why = {e["url"]: e["reason"] for e in p.evidence if not e["kept"]}
     assert why["https://vendor.example/acme-on-guidewire"].startswith("not read: Acme is in AU")
     # A company whose country is unknown is still read.
@@ -203,6 +203,31 @@ async def test_a_page_about_a_company_known_to_be_elsewhere_is_not_given_to_the_
     p.judge, p.countries = Judge(Counting()), ["US"]
     await p._read_one("https://vendor.example/acme-on-guidewire", product_for("Guidewire"))
     assert Counting.calls == 1
+
+
+async def test_read_loop_reads_two_pages_concurrently_and_defer_lookup_skips_website_search():
+    in_flight = 0
+    peak = 0
+    pages = {
+        "https://a.example/acme": story("Acme"),
+        "https://b.example/globex": story("Globex"),
+    }
+
+    async def slow_fetch(url):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        return parse_page(url, pages[url])
+
+    p = provider(lambda q: [(u, "story") for u in pages], pages)
+    p.fetch_page = slow_fetch
+    p.defer_lookup = True
+    results = await p.discover(spec())
+    assert peak == 2
+    assert results == []
+    assert {e["company"] for e in p.evidence if e["kept"]} == {"Acme", "Globex"}
 
 
 async def test_a_sentence_a_site_repeats_on_its_pages_is_navigation_and_settles_none_of_them():

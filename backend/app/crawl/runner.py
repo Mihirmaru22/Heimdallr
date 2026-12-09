@@ -171,6 +171,7 @@ class CrawlRunner:
         self.done_sites: set[str] = set()
         self.told_unchecked = False
         self.facts: list[dict[str, Any]] = []  # what checks established about companies, saved with each page
+        self.evidence_sources: dict[tuple[str, str], str] = {}  # (company_cf, url) -> provider name
         self.country_checks: dict[str, int] = {}  # "only these countries": sites per outcome (IN_COUNTRY...)
         self.settings = get_settings()
         self.resolver = resolver
@@ -314,6 +315,8 @@ class CrawlRunner:
                     readers_left -= 1
                 if hasattr(provider, "resolver"):
                     provider.resolver = self.entity_resolver
+                if hasattr(provider, "defer_lookup"):
+                    provider.defer_lookup = True
                 try:
                     results = await self._discover_or_cancel(provider)
                     per_provider.append(results)
@@ -380,17 +383,29 @@ class CrawlRunner:
         """Match every company a source named to a registered entity, once, before anything is crawled: the
         registry's country becomes the company's country fact (and the crawl's), and its official website gives
         a company with proof but no website found one. Returns the companies that gained a website this way."""
+        from app.discovery.case_studies import WEBSITE_LOOKUP_CONCURRENCY
         from app.discovery.entities import resolution_facts
         from app.discovery.providers import DiscoveryResult
+        from app.discovery.websites import UNVERIFIED
+        from app.search import SearchHub
 
         d = self.spec.discovery
         named = [r for group in per_provider for r in group if r.hint.get("company_name") and r.method != "seed"]
+        def source_for(e: Evidence) -> str:
+            company = (e.company or "").casefold()
+            return (self.evidence_sources.get((company, e.url or ""))
+                    or self.evidence_sources.get((company, ""))
+                    or ("news" if e.source_type == "News article" else "case_studies"))
+
         with session_scope(self.org_id) as db:
             homeless = db.execute(select(Evidence).where(
                 Evidence.job_id == self.job_id, Evidence.kept.is_(True), Evidence.website == "",
                 Evidence.verdict.in_(("Confirmed", "Likely")))).scalars().all()
             homeless = [{"company": e.company, "verdict": e.verdict, "quote": e.quote, "url": e.url,
-                         "date": e.evidence_date, "type": e.source_type, "strength": e.strength} for e in homeless]
+                         "date": e.evidence_date, "type": e.source_type, "strength": e.strength,
+                         "source": source_for(e)} for e in homeless]
+            country_facts = db.execute(select(CompanyFact.company, CompanyFact.value).where(
+                CompanyFact.job_id == self.job_id, CompanyFact.kind == "country")).all()
         if not (named and d.countries) and not homeless:
             return []
         self.note("search", f"Matching {len(named) + len(homeless)} named companies to registry entries "
@@ -420,37 +435,55 @@ class CrawlRunner:
                 if res.country:
                     settled += 1
                     r.hint["country"], r.hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
+        elsewhere_names = {
+            c.casefold() for c, val in country_facts
+            if d.countries and val and val not in d.countries
+        }
         best: dict[str, dict[str, Any]] = {}
         for e in homeless:
             key = e["company"].casefold()
+            if key in elsewhere_names:
+                continue
             if key not in best or e["strength"] > best[key]["strength"]:
                 best[key] = e
+        ordered_homeless = sorted(best.values(), key=lambda e: -e["strength"])
         place = " ".join(COUNTRY_QIDS[c][1] for c in d.countries[:1] if c in COUNTRY_QIDS)
-        finder = (WebsiteFinder(self.client, self.settings.searxng_url, self.fetch_text)
+        finder = (WebsiteFinder(self.client, self.settings.searxng_url, self.fetch_text,
+                                hub=SearchHub.from_settings(self.client, self.settings.searxng_url))
                   if search_configured(self.settings.searxng_url) else None)
-        for e in best.values():
+        sem = asyncio.Semaphore(WEBSITE_LOOKUP_CONCURRENCY)
+
+        async def resolve_one(e: dict[str, Any]) -> tuple[dict[str, Any], Any, str, str]:
             res = await resolver.resolve(e["company"])
-            verified_site = ""
+            verified_site, how = "", ""
             if not res.country and not res.website and finder is not None:
                 # Ambiguous one-word names ("EnerSys", "SRAM", "HP") stay unconfirmed without a website: verify
                 # the homepage by reading it first, then re-resolve so the registry entity's website confirms it.
-                site, how = await finder.find(e["company"], context=place, unverified_ok=False)
-                if site:
-                    verified_site = site
-                    self.facts.append({"site": registered_domain(site), "company": e["company"],
-                                       "kind": "website", "value": site, "by": "web search", "detail": how,
-                                       "source_url": e["url"], "quote": ""})
-                    res = await resolver.resolve(e["company"], site)
+                async with sem:
+                    verified_site, how = await finder.find(e["company"], context=place, unverified_ok=False)
+                if verified_site:
+                    res = await resolver.resolve(e["company"], verified_site)
+            return e, res, verified_site, how
+
+        for e, res, verified_site, how in await asyncio.gather(*(resolve_one(e) for e in ordered_homeless)):
+            if verified_site:
+                self.facts.append({"site": registered_domain(verified_site), "company": e["company"],
+                                   "kind": "website", "value": verified_site, "by": "web search", "detail": how,
+                                   "source_url": e["url"], "quote": ""})
             target = res.website or verified_site
             self.facts += resolution_facts(e["company"], registered_domain(target) if target else "", res)
+            if d.countries and res.country and res.country not in d.countries:
+                continue
             if not target:
                 continue
             hint = {"company_name": e["company"], "website_url": target, "uses_technology": e["verdict"],
                     "evidence": e["quote"], "evidence_url": e["url"], "evidence_date": e["date"],
-                    "evidence_type": e["type"], "_source": e["url"], "_strength": e["strength"]}
+                    "evidence_type": e["type"], "_source": e["url"], "_strength": e["strength"],
+                    "_website_unverified": UNVERIFIED in how}
             if res.country:
                 hint["country"], hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
-            added.append(DiscoveryResult(target, "case_studies", hint, referrer=e["url"]))
+            added.append(DiscoveryResult(target, e["source"], {k: v for k, v in hint.items() if v},
+                                         referrer=e["url"]))
             from_who = f" from {res.by.removeprefix('registry: ')}" if res.website else " (verified on homepage)"
             self.note("search", f"Website of {e['company']}{from_who}: {target}", target, source="registries")
         self.save_facts()
@@ -561,6 +594,11 @@ class CrawlRunner:
         """Every piece of proof a source looked at, kept or rejected, for the Evidence and Rejected sheets."""
         if not evidence:
             return
+        for e in evidence:
+            if e.get("kept") and e.get("company"):
+                company = str(e["company"]).casefold()
+                self.evidence_sources[(company, str(e.get("url") or ""))] = source
+                self.evidence_sources.setdefault((company, ""), source)
         cols = {c.name: getattr(c.type, "length", None) for c in Evidence.__table__.columns
                 if c.name not in ("id", "org_id", "job_id", "created_at")}
 
@@ -882,12 +920,18 @@ class CrawlRunner:
     def _save_page(self, url_id: uuid.UUID, final: str, result, doc: PageDoc,
                    candidates: dict[str, list[dict[str, Any]]], hint: dict[str, Any] | None = None) -> None:
         """The page and its candidates; with `hint`, its frontier row is marked fetched in the same transaction."""
+        # A page can be saved twice: a page whose reading outlasts its lease (model calls queued behind the
+        # free-model pace) is handed to a second worker, and a page read to check a site's country can also be
+        # queued in its own right. The first save stands; a second one used to fail the whole job on
+        # fetched_pages_url_id_key (veeva-india on PR #41, minovalife.com, 2026-12-08).
+        values = dict(org_id=self.org_id, job_id=self.job_id, url_id=url_id, final_url=final,
+                      http_status=result.status, content_type=result.content_type[:128],
+                      bytes=len(result.body), content_hash=result.sha256,
+                      fetch_mode=getattr(result, "fetch_mode", "")[:16], title=doc.title[:1000],
+                      text_excerpt=doc.text[:2000], candidates=candidates)
         with session_scope(self.org_id) as db:
-            db.add(FetchedPage(org_id=self.org_id, job_id=self.job_id, url_id=url_id, final_url=final,
-                               http_status=result.status, content_type=result.content_type[:128],
-                               bytes=len(result.body), content_hash=result.sha256,
-                               fetch_mode=result.fetch_mode[:16], title=doc.title[:1000],
-                               text_excerpt=doc.text[:2000], candidates=candidates))
+            db.execute(insert(FetchedPage).values(**values)
+                       .on_conflict_do_nothing(index_elements=[FetchedPage.url_id]))
             if hint is not None:
                 db.execute(update(DiscoveredUrl).where(DiscoveredUrl.id == url_id).values(
                     status=UrlStatus.fetched, status_reason=None, lease_until=None, hint=hint))

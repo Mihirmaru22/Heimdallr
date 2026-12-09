@@ -141,36 +141,43 @@ def run_job(job_id: uuid.UUID, *, resolver=None, redis=None, client_factory=None
         log.warning("job %s is already being worked on; this duplicate delivery does nothing", job_id)
         return "running_elsewhere"
     from app.llm.openrouter import JOB
+    from app.search import JOB_SEARCH_CALLS
 
     token = JOB.set(str(job_id))  # every model call made for this job is counted under it, by step
+    search_token = JOB_SEARCH_CALLS.set({})
     try:
         with _beating(job_id, org.id):
             return _run(job_id, job, org, schema, resolver, redis, client_factory)
     finally:
         JOB.reset(token)
-        _keep_model_calls(job_id, org.id, schema.id)
+        search_counts = JOB_SEARCH_CALLS.get() or {}
+        JOB_SEARCH_CALLS.reset(search_token)
+        _keep_model_calls(job_id, org.id, schema.id, search_counts)
 
 
-def _keep_model_calls(job_id: uuid.UUID, org_id: uuid.UUID, schema_id: uuid.UUID) -> None:
-    """The job's model calls per step (answered and failed), stored with the job, and its plan's calls: the report
-    reads them from the job, not from Redis, which keeps them only for a while."""
+def _keep_model_calls(job_id: uuid.UUID, org_id: uuid.UUID, schema_id: uuid.UUID,
+                      search_counts: dict[str, dict[str, int]] | None = None) -> None:
+    """The job's model calls per step and search calls per service, stored with the job."""
     from app.llm.openrouter import State
 
+    calls, plan = {}, {}
     try:
         state = State()
         calls, plan = state.calls(str(job_id)), state.calls(f"schema:{schema_id}")
     except Exception:  # noqa: BLE001 - counts are a report, never a reason to fail the job
         log.warning("could not read the model call counts of job %s", job_id)
-        return
     with session_scope(org_id) as db:
         job = db.get(CrawlJob, job_id)
         if job is not None:
-            # Flat integer counters ("model_calls.proof_read.answered"), like every other counter of a job.
+            # Flat integer counters ("model_calls.proof_read.answered", "search_calls.keenable.answered").
             flat = {f"{scope}.{step}.{outcome}": n for scope, counts in (("model_calls", calls),
                                                                           ("plan_model_calls", plan))
                     for step, c in counts.items() for outcome, n in c.items()}
-            job.counters = {**{k: v for k, v in (job.counters or {}).items() if not k.startswith(
-                ("model_calls.", "plan_model_calls."))}, **flat, "model_calls_kept": 1}
+            search_flat = {f"search_calls.{svc}.{outcome}": n for svc, c in (search_counts or {}).items()
+                           for outcome, n in c.items()}
+            base = {k: v for k, v in (job.counters or {}).items() if not k.startswith(
+                ("model_calls.", "plan_model_calls.", "search_calls."))}
+            job.counters = {**base, **flat, **search_flat, "model_calls_kept": 1, "search_calls_kept": 1}
 
 
 def _run(job_id: uuid.UUID, job: CrawlJob, org: Organization, schema: ExtractionSchema, resolver, redis,
