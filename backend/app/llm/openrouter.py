@@ -326,10 +326,21 @@ class OpenRouter:
         self.client = client
         self.state = state
         self.sleep = sleep
+        self.google = None
 
     def _state(self) -> State:
         self.state = self.state or State()
         return self.state
+
+    async def _google(self):
+        """The Google AI Studio client, when a key is configured (shares this client and the Redis counters)."""
+        if not get_settings().google_ai_api_key.get_secret_value():
+            return None
+        if getattr(self, "google", None) is None:
+            from app.llm.google import GoogleAI
+
+            self.google = GoogleAI(await self._http(), self._state().r)
+        return self.google
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}", "X-Title": "WebData AI (local)"}
@@ -417,11 +428,25 @@ class OpenRouter:
                    temperature: float = 0.0, avoid: str | None = None, step: str | None = None) -> Reply:
         """One completion from the best available free model, trying the next free model if one fails.
         `avoid` puts that model last, for a second opinion from a different one. `step` names what the call is
-        for in the logs and the job's counts (else the caller's STEP)."""
-        await self._check_allowance()
+        for in the logs and the job's counts (else the caller's STEP).
+
+        Google AI Studio's free models (app/llm/google.py) are asked first when a key is set; OpenRouter takes
+        the call when none of them can right now."""
         state = self._state()
         step = step or STEP.get()
         scope = JOB.get()
+        google = await self._google()
+        if google is not None and google.configured and not state.disabled():
+            from app.llm.google import GoogleUnavailable
+
+            try:
+                text, model, pt, ct, tried = await google.chat(
+                    messages, json_mode=json_mode, max_tokens=max(max_tokens, MIN_TOKENS),
+                    temperature=temperature, avoid=avoid, step=step, scope=scope, count_step=state.count_step)
+                return Reply(text, model, pt, ct, tried)
+            except GoogleUnavailable as exc:
+                log.debug("Google AI Studio: %s; asking OpenRouter", exc)
+        await self._check_allowance()
         catalogue = [m for m in await self.free_models() if not state.cooling(m)]
         rates = state.answer_rates()
         # Best first by what today measured; the admin's preference and the catalogue order break ties.
