@@ -293,7 +293,9 @@ class CrawlRunner:
             # The reading budget is shared: each source that reads proof pages gets an equal share of what is left
             # when its turn comes, so one source cannot spend it all (case studies read for the whole hour once and
             # no news article was read); time a source does not need passes to the next.
-            readers_left = sum(hasattr(p, "deadline") for p in providers)
+            # A source that only takes what the others leave (company_search with no industry: Windchill US read 31
+            # case-study pages instead of 142 when it held a share, 2026-12-09) is not counted when sharing.
+            readers_left = sum(hasattr(p, "deadline") and not getattr(p, "leftover_only", False) for p in providers)
             for provider in providers:
                 label = SOURCE_NAMES.get(provider.name, provider.name)
                 if provider.name != "seeds":
@@ -312,7 +314,7 @@ class CrawlRunner:
                 if hasattr(provider, "deadline"):
                     provider.deadline = reading_share(time.monotonic(), self.read_deadline, readers_left,
                                                       getattr(provider, "max_share", 1.0))
-                    readers_left -= 1
+                    readers_left -= not getattr(provider, "leftover_only", False)
                 if hasattr(provider, "resolver"):
                     provider.resolver = self.entity_resolver
                 if hasattr(provider, "proven"):
