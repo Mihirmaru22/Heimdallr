@@ -12,7 +12,7 @@ _SCHEMA_ENSURED = False
 def _ensure_schema(conn) -> None:
     global _SCHEMA_ENSURED
     if not _SCHEMA_ENSURED:
-        _ensure_schema(conn)
+        conn.execute(SCHEMA_SQL)
         _SCHEMA_ENSURED = True
 
 SCHEMA_SQL = """

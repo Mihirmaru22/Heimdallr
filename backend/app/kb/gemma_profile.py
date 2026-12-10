@@ -414,7 +414,7 @@ async def _call_gemma_once(
             msg = str((body.get("error") or {}).get("message", ""))[:120]
             if resp.status_code >= 500 and attempt < 7:
                 retries += 1
-                delay = min(60.0, 2.0 * (2 ** min(4, attempt))) + random.uniform(0.1, 0.8)  # noqa: S311
+                delay = min(60.0, 8.0 * (2 ** min(3, attempt))) + random.uniform(0.5, 2.0)  # noqa: S311
                 await asyncio.sleep(delay)
                 continue
             return {
@@ -480,7 +480,7 @@ async def _run_gemma_items(
         for m in models
     }
     wmap = workers_by_model or {
-        m: (6 if "26b" in m else 8) for m in models
+        m: (4 if "26b" in m else 3) for m in models
     }
     t_batch0 = time.monotonic()
     async with httpx.AsyncClient(timeout=90.0) as client:
