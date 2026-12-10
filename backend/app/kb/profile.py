@@ -19,7 +19,7 @@ PROFILE_COLS = (
     "uk_net_assets", "uk_turnover", "uk_employees",
     "usaspending_obligated", "usaspending_subsidiary_obligated", "usaspending_awards",
     "company_phone_count", "branch_phone_count", "clean_email_count", "branch_count",
-    "open_jobs", "ats", "leadership_count",
+    "open_jobs", "hiring_status", "ats", "leadership_count",
     "techs", "verified_tools", "compliance", "countries", "hiring_departments", "sources",
 )
 
@@ -86,6 +86,7 @@ def _create_profile_table(conn, name: str) -> None:
             clean_email_count integer NOT NULL DEFAULT 0,
             branch_count integer NOT NULL DEFAULT 0,
             open_jobs integer NOT NULL DEFAULT 0,
+            hiring_status text NOT NULL DEFAULT 'unknown',
             ats text,
             leadership_count integer NOT NULL DEFAULT 0,
             techs text[] NOT NULL DEFAULT '{{}}',
@@ -306,6 +307,9 @@ def refresh_company_profile(conn) -> dict[str, int]:
              + coalesce(bra.br_email_count, 0))::int,
             coalesce(bra.branch_count, 0),
             coalesce(hir.total_open_jobs, 0),
+            coalesce(nullif(hir.hiring_status, 'unknown'),
+                     CASE WHEN hir.total_open_jobs > 0 THEN 'open_roles'
+                          WHEN hir.domain IS NOT NULL THEN 'no_open_roles' ELSE 'unknown' END),
             hir.ats,
             coalesce(ppl.cnt, 0),
             coalesce(ta.techs, '{{}}'::text[]),

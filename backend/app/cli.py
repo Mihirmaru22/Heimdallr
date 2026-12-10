@@ -641,7 +641,7 @@ def kb_link_sec(refresh: bool) -> None:
     )
 
 
-def kb_load_hiring() -> None:
+def kb_load_hiring(ats_only: bool = False, pages_only: bool = False) -> None:
     import time
 
     import psycopg
@@ -653,8 +653,22 @@ def kb_load_hiring() -> None:
     settings = get_settings()
     t0 = time.monotonic()
     with psycopg.connect(kb_dsn(), autocommit=True) as conn:
-        boards, saved = hiring.load_from_company_pages(conn, user_agent=settings.user_agent)
-    print(f"ATS hiring in {time.monotonic() - t0:.1f}s: boards_found={boards:,}, loaded={saved:,}")
+        found = updated = 0
+        if not pages_only:
+            found, updated = hiring.load_from_company_pages(conn, user_agent=settings.user_agent)
+        pg_stats = {} if ats_only else hiring.backfill_hiring_from_company_pages(conn)
+        cohort_pct = 0.0
+        if conn.execute("SELECT to_regclass('kb.depth_cohort')").fetchone()[0]:
+            tot, known = conn.execute(
+                "SELECT count(*), count(*) FILTER (WHERE h.hiring_status IN ('open_roles', 'no_open_roles')) "
+                "FROM kb.depth_cohort c LEFT JOIN kb.company_hiring h ON h.domain = c.domain"
+            ).fetchone()
+            cohort_pct = round(100.0 * known / tot, 2) if tot else 0.0
+    print(
+        f"Hiring sync finished in {time.monotonic() - t0:.1f}s: "
+        f"ats_boards={found:,} (fetched={updated:,}), pages={pg_stats}, cohort_known_pct={cohort_pct:.2f}%.",
+        flush=True,
+    )
 
 
 def kb_build_profile(snapshot: bool, bench: bool) -> None:
@@ -1448,7 +1462,9 @@ def main() -> None:
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata LEI SPARQL")
     p = sub.add_parser("kb-link-sec", help="resolve domains/QIDs for all listed SEC issuers via Wikidata")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata SPARQL JSON")
-    p = sub.add_parser("kb-load-hiring", help="fetch ATS job-board department counts into kb.company_hiring")
+    p = sub.add_parser("kb-load-hiring", help="fetch ATS job boards and analyze careers pages")
+    p.add_argument("--ats-only", action="store_true", help="only fetch public ATS boards")
+    p.add_argument("--pages-only", action="store_true", help="only parse crawled careers/job pages")
     p = sub.add_parser("kb-build-profile", help="rebuild provenance Golden Record kb.company_profile")
     p.add_argument("--no-snapshot", action="store_true", help="skip recording kb.company_signal_history")
     p.add_argument("--no-bench", action="store_true", help="skip real-query latency benchmark")
@@ -1533,7 +1549,7 @@ def main() -> None:
     if args.cmd == "kb-link-sec":
         return kb_link_sec(args.refresh)
     if args.cmd == "kb-load-hiring":
-        return kb_load_hiring()
+        return kb_load_hiring(args.ats_only, args.pages_only)
     if args.cmd == "kb-build-profile":
         return kb_build_profile(not args.no_snapshot, not args.no_bench)
     if args.cmd == "kb-load-gleif-parents":
