@@ -11,6 +11,7 @@ import json
 import math
 import re
 import time
+import traceback
 from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+from app.kb import loop_resilience
 from app.kb.teach import PAGE_CHARS, PROFILE_PAGE_CHARS, SECTORS, TAIL_CHARS, page_for_model
 
 SCHEMA_SQL = """
@@ -44,6 +46,7 @@ ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS sector_confidence text;
 ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS hiring_status text;
 ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS open_roles integer;
 ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS job_ads text;
+ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS retry_count integer NOT NULL DEFAULT 0;
 """
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -337,7 +340,7 @@ async def _call_gemma_once(
             )
         except httpx.HTTPError as exc:
             if attempt < 7:
-                await asyncio.sleep(min(20.0, 3.0 * (attempt + 1)))
+                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=15.0, cap=600.0))
                 continue
             return {"model": model, "error": f"{type(exc).__name__}: {exc}", "seconds": round(time.monotonic() - t0, 2)}
         elapsed = round(time.monotonic() - t0, 2)
@@ -350,13 +353,13 @@ async def _call_gemma_once(
             if "per day" in msg.lower():
                 return {"model": model, "error": f"daily limit hit: {msg[:120]}", "seconds": elapsed}
             if attempt < 7:
-                await asyncio.sleep(15.0 + 3.0 * attempt)
+                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=15.0, cap=600.0))
                 continue
             return {"model": model, "error": f"HTTP 429: {msg[:120]}", "seconds": elapsed}
         if resp.status_code != 200:
             msg = str((body.get("error") or {}).get("message", ""))[:120]
             if resp.status_code >= 500 and attempt < 7:
-                await asyncio.sleep(min(25.0, 3.0 * (attempt + 1)))
+                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=15.0, cap=600.0))
                 continue
             return {"model": model, "error": f"HTTP {resp.status_code}: {msg}", "seconds": elapsed}
 
@@ -414,17 +417,33 @@ async def _run_gemma_items(
                     it = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
-                res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter)
-                res["domain"] = it["domain"]
-                if (res.get("error") or "").startswith("daily limit hit"):
-                    exhausted.add(model)
-                    if any(m not in exhausted for m in models):
-                        queue.put_nowait(it)
-                        queue.task_done()
+                dom = it.get("domain", "?")
+                try:
+                    res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter)
+                    res["domain"] = dom
+                    if (res.get("error") or "").startswith("daily limit hit"):
+                        exhausted.add(model)
+                        if any(m not in exhausted for m in models):
+                            queue.put_nowait(it)
+                            return
+                        save_fn(res)
+                        results.append(res)
                         return
-                save_fn(res)
-                results.append(res)
-                queue.task_done()
+                    save_fn(res)
+                    results.append(res)
+                    if len(results) % 50 == 0:
+                        print(f"  [gemma_218k] progress {len(results):,}/{len(items):,}", flush=True)
+                except Exception as exc:  # noqa: BLE001 - isolate single domain failure
+                    tb = traceback.format_exc()
+                    print(f"  [gemma_218k] FAIL domain={dom}: {type(exc).__name__}: {exc}", flush=True)
+                    err_res = {"domain": dom, "model": model, "error": f"{type(exc).__name__}: {exc}", "traceback": tb}
+                    try:
+                        save_fn(err_res)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                    results.append(err_res)
+                finally:
+                    queue.task_done()
 
         tasks = [worker(m) for m in models for _ in range(max(1, wmap.get(m, 3)))]
         await asyncio.gather(*tasks)
@@ -615,13 +634,19 @@ def build_comparison_report(rows: list[dict[str, Any]], use_embeddings: bool = T
 
 def _save_result(conn, res: dict[str, Any]) -> None:
     prof: GemmaProfile | None = res.get("profile")
+    dom = res["domain"]
+    err = res.get("error")
+    if err:
+        loop_resilience.record_failure(conn, "gemma_218k", dom, err, tb=res.get("traceback"), max_attempts=3)
+    else:
+        loop_resilience.clear_failure(conn, "gemma_218k", dom)
     conn.execute(
         """INSERT INTO kb.gemma_profile (
                domain, model, source, sector, niche, offers, serves, description,
                locations, people, hiring_status, open_roles, job_ads,
-               prompt_tokens, reply_tokens, raw, error, seconds, labelled_at
+               prompt_tokens, reply_tokens, raw, error, seconds, retry_count, labelled_at
            ) VALUES (
-               %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
+               %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
            )
            ON CONFLICT (domain) DO UPDATE SET
                model = EXCLUDED.model, source = 'gemma',
@@ -653,6 +678,7 @@ def _save_result(conn, res: dict[str, Any]) -> None:
             prof.raw if prof else res.get("raw"),
             res.get("error"),
             res.get("seconds"),
+            1 if err else 0,
         ),
     )
 
@@ -679,7 +705,7 @@ def select_profile_targets(conn, limit: int = 500, skip_claude: bool = True) -> 
               AND NOT EXISTS (
                   SELECT 1 FROM kb.gemma_profile g
                   WHERE g.domain = l.domain
-                    AND (g.error IS NULL OR (
+                    AND (g.error IS NULL OR g.retry_count >= 3 OR (
                         g.error NOT LIKE 'HTTP 503%%'
                         AND g.error NOT LIKE 'HTTP 429%%'
                         AND g.error NOT LIKE 'ReadTimeout%%'
@@ -782,7 +808,12 @@ def run_gemma_profiles(
         )
     conf = sync_sector_confidence(conn, domains=domains)
     per_model = Counter(r["model"] for r in res_list if not r.get("error"))
+    quota_hit = any((r.get("error") or "").startswith("daily limit hit") for r in res_list)
+    all_daily_exhausted = bool(res_list) and quota_hit and all(
+        bool(r.get("error")) for r in res_list
+    )
     return {
+        "quota_exhausted": all_daily_exhausted,
         "selected": len(domains),
         "processed": len(res_list),
         "succeeded": sum(1 for r in res_list if not r.get("error")),
