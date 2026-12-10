@@ -6,6 +6,14 @@ import logging
 import traceback
 
 log = logging.getLogger(__name__)
+_SCHEMA_ENSURED = False
+
+
+def _ensure_schema(conn) -> None:
+    global _SCHEMA_ENSURED
+    if not _SCHEMA_ENSURED:
+        _ensure_schema(conn)
+        _SCHEMA_ENSURED = True
 
 SCHEMA_SQL = """
 CREATE SCHEMA IF NOT EXISTS kb;
@@ -56,7 +64,7 @@ def record_failure(
     max_attempts: int = 3,
 ) -> tuple[int, str]:
     """Record one domain failure cleanly; mark `exhausted` once `attempts >= max_attempts`."""
-    conn.execute(SCHEMA_SQL)
+    _ensure_schema(conn)
     etype, msg = error_label(exc_or_msg)
     trace_txt = (tb or (traceback.format_exc() if isinstance(exc_or_msg, BaseException) else "")).replace("\x00", "")
     trace_txt = trace_txt[:3000] if trace_txt and trace_txt.strip() != "NoneType: None" else ""
@@ -85,7 +93,7 @@ def record_failure(
 
 def clear_failure(conn, loop_name: str, domain: str) -> None:
     """Remove domain from active failure queue once processed cleanly."""
-    conn.execute(SCHEMA_SQL)
+    _ensure_schema(conn)
     conn.execute(
         "DELETE FROM kb.loop_failure WHERE loop_name = %s AND domain = %s",
         (loop_name, domain[:253]),

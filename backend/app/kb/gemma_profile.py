@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import random
 import re
 import time
 import traceback
@@ -219,21 +220,27 @@ def to_gemma_request(prompt: str, max_output_tokens: int = 2048) -> dict[str, An
     }
 
 
-class SlidingRateLimiter:
-    """Per-model 60-second sliding TPM + RPM gate to stay safely inside AI Studio free tier."""
+def estimate_tokens(prompt: str) -> int:
+    """Estimate prompt + concise JSON reply tokens (~0.21 tok/char + ~160 reply) without massive over-reserve."""
+    return max(400, int(len(prompt) * 0.21) + 160)
 
-    def __init__(self, tpm: int = 14_500, rpm: int = 24) -> None:
+
+class SlidingRateLimiter:
+    """Per-model 60-second sliding TPM + RPM gate with failed-call refund & stagger."""
+
+    def __init__(self, tpm: int = 15_500, rpm: int = 28) -> None:
         self.tpm = tpm
         self.rpm = rpm
         self._events: deque[tuple[float, int]] = deque()
         self._lock = asyncio.Lock()
 
     def _prune(self, now: float) -> None:
-        cutoff = now - 61.0
+        cutoff = now - 60.2
         while self._events and self._events[0][0] < cutoff:
             self._events.popleft()
 
-    async def acquire(self, est_tokens: int) -> float:
+    async def acquire(self, est_tokens: int) -> tuple[float, float]:
+        t_start = time.monotonic()
         while True:
             wait_s = 0.0
             async with self._lock:
@@ -242,14 +249,23 @@ class SlidingRateLimiter:
                 used_tok = sum(t for _, t in self._events)
                 if len(self._events) >= self.rpm or (used_tok + est_tokens > self.tpm and self._events):
                     oldest = self._events[0][0]
-                    wait_s = max(0.5, oldest + 61.2 - now)
+                    wait_s = max(0.15, oldest + 60.2 - now) + random.uniform(0.02, 0.25)  # noqa: S311
                 else:
                     self._events.append((now, est_tokens))
-                    return now
+                    return now, now - t_start
             await asyncio.sleep(wait_s)
+
+    async def release(self, reserved_ts: float, est_tokens: int) -> None:
+        """Refund unused reservation immediately on 429/503/timeout so failed attempts never block the gate."""
+        async with self._lock:
+            for idx, (ts, tok) in enumerate(self._events):
+                if ts == reserved_ts and tok == est_tokens:
+                    del self._events[idx]
+                    break
 
     async def record_actual(self, reserved_ts: float, est_tokens: int, actual_tokens: int) -> None:
         if actual_tokens <= 0:
+            await self.release(reserved_ts, est_tokens)
             return
         async with self._lock:
             for idx, (ts, tok) in enumerate(self._events):
@@ -326,11 +342,15 @@ async def _call_gemma_once(
     model: str,
     prompt: str,
     limiter: SlidingRateLimiter,
+    telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    est_tokens = len(prompt) // 4 + 350
+    est_tokens = estimate_tokens(prompt)
     payload = to_gemma_request(prompt, max_output_tokens=2048)
+    gate_wait_total = 0.0
+    retries = 0
     for attempt in range(8):
-        reserved_ts = await limiter.acquire(est_tokens)
+        reserved_ts, gw = await limiter.acquire(est_tokens)
+        gate_wait_total += gw
         t0 = time.monotonic()
         try:
             resp = await client.post(
@@ -339,35 +359,82 @@ async def _call_gemma_once(
                 headers={"x-goog-api-key": api_key},
             )
         except httpx.HTTPError as exc:
+            await limiter.release(reserved_ts, est_tokens)
+            if telemetry is not None:
+                telemetry[model]["timeouts"] += 1
             if attempt < 7:
-                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=15.0, cap=600.0))
+                retries += 1
+                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=4.0, cap=600.0))
                 continue
-            return {"model": model, "error": f"{type(exc).__name__}: {exc}", "seconds": round(time.monotonic() - t0, 2)}
+            return {
+                "model": model,
+                "error": f"{type(exc).__name__}: {exc}",
+                "seconds": round(time.monotonic() - t0, 2),
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
+            }
         elapsed = round(time.monotonic() - t0, 2)
         try:
             body = resp.json()
         except ValueError:
             body = {}
         if resp.status_code == 429:
+            await limiter.release(reserved_ts, est_tokens)
+            if telemetry is not None:
+                telemetry[model]["http_429"] += 1
             msg = str((body.get("error") or {}).get("message", ""))
             if "per day" in msg.lower():
-                return {"model": model, "error": f"daily limit hit: {msg[:120]}", "seconds": elapsed}
+                return {
+                    "model": model,
+                    "error": f"daily limit hit: {msg[:120]}",
+                    "seconds": elapsed,
+                    "gate_wait_s": round(gate_wait_total, 2),
+                    "retries": retries,
+                }
             if attempt < 7:
-                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=15.0, cap=600.0))
+                retries += 1
+                ra = resp.headers.get("retry-after", "")
+                try:
+                    delay = max(1.0, min(600.0, float(ra)))
+                except ValueError:
+                    delay = loop_resilience.safe_backoff_seconds(attempt, base=8.0, cap=600.0)
+                await asyncio.sleep(delay + random.uniform(0.1, 1.0))  # noqa: S311
                 continue
-            return {"model": model, "error": f"HTTP 429: {msg[:120]}", "seconds": elapsed}
+            return {
+                "model": model,
+                "error": f"HTTP 429: {msg[:120]}",
+                "seconds": elapsed,
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
+            }
         if resp.status_code != 200:
+            await limiter.release(reserved_ts, est_tokens)
+            if telemetry is not None and resp.status_code == 503:
+                telemetry[model]["http_503"] += 1
             msg = str((body.get("error") or {}).get("message", ""))[:120]
             if resp.status_code >= 500 and attempt < 7:
-                await asyncio.sleep(loop_resilience.safe_backoff_seconds(attempt, base=15.0, cap=600.0))
+                retries += 1
+                delay = min(60.0, 2.0 * (2 ** min(4, attempt))) + random.uniform(0.1, 0.8)  # noqa: S311
+                await asyncio.sleep(delay)
                 continue
-            return {"model": model, "error": f"HTTP {resp.status_code}: {msg}", "seconds": elapsed}
+            return {
+                "model": model,
+                "error": f"HTTP {resp.status_code}: {msg}",
+                "seconds": elapsed,
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
+            }
 
         usage = body.get("usageMetadata") or {}
         p_tok = int(usage.get("promptTokenCount") or 0)
         r_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
         tot_tok = int(usage.get("totalTokenCount") or (p_tok + r_tok))
         await limiter.record_actual(reserved_ts, est_tokens, tot_tok)
+        if telemetry is not None:
+            telemetry[model]["ok"] += 1
+            telemetry[model]["lat_sum"] += elapsed
+            telemetry[model]["gate_wait_sum"] += gate_wait_total
+            telemetry[model]["retries"] += retries
         raw = extract_reply_text(body)
         try:
             prof = parse_gemma_profile(raw)
@@ -379,6 +446,8 @@ async def _call_gemma_once(
                 "raw": raw,
                 "error": f"parse: {exc}",
                 "seconds": elapsed,
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
             }
         return {
             "model": model,
@@ -386,6 +455,8 @@ async def _call_gemma_once(
             "prompt_tokens": p_tok,
             "reply_tokens": r_tok,
             "seconds": elapsed,
+            "gate_wait_s": round(gate_wait_total, 2),
+            "retries": retries,
         }
     return {"model": model, "error": "exhausted retries", "seconds": 0.0}
 
@@ -402,11 +473,16 @@ async def _run_gemma_items(
     for it in items:
         queue.put_nowait(it)
     results: list[dict[str, Any]] = []
-    limiters = {m: SlidingRateLimiter(tpm=14_500, rpm=24) for m in models}
+    limiters = {m: SlidingRateLimiter(tpm=15_500, rpm=28) for m in models}
     exhausted: set[str] = set()
-    wmap = workers_by_model or {
-        m: (4 if "26b" in m else 3) for m in models
+    telemetry = {
+        m: {"ok": 0, "http_429": 0, "http_503": 0, "timeouts": 0, "retries": 0, "lat_sum": 0.0, "gate_wait_sum": 0.0}
+        for m in models
     }
+    wmap = workers_by_model or {
+        m: (6 if "26b" in m else 8) for m in models
+    }
+    t_batch0 = time.monotonic()
     async with httpx.AsyncClient(timeout=90.0) as client:
         async def worker(model: str) -> None:
             limiter = limiters[model]
@@ -419,7 +495,7 @@ async def _run_gemma_items(
                     return
                 dom = it.get("domain", "?")
                 try:
-                    res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter)
+                    res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter, telemetry)
                     res["domain"] = dom
                     if (res.get("error") or "").startswith("daily limit hit"):
                         exhausted.add(model)
@@ -447,6 +523,17 @@ async def _run_gemma_items(
 
         tasks = [worker(m) for m in models for _ in range(max(1, wmap.get(m, 3)))]
         await asyncio.gather(*tasks)
+    mins = max(0.01, (time.monotonic() - t_batch0) / 60.0)
+    for m, st in telemetry.items():
+        if st["ok"] or st["http_429"] or st["http_503"] or st["timeouts"]:
+            n_ok = max(1, st["ok"])
+            print(
+                f"  [telemetry] {m}: {st['ok']} ok ({st['ok']/mins:.2f}/min) | "
+                f"avg_lat={st['lat_sum']/n_ok:.2f}s gate_wait={st['gate_wait_sum']:.1f}s "
+                f"(avg={st['gate_wait_sum']/n_ok:.2f}s) | 429={st['http_429']} 503={st['http_503']} "
+                f"to={st['timeouts']} retries={st['retries']}",
+                flush=True,
+            )
     return results
 
 

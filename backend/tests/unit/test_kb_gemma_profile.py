@@ -141,3 +141,19 @@ def test_gemma_profile_parses_hiring_status_and_preserves_existing_rows():
     p_unk = parse_gemma_profile('{"sector": "Technology", "niche": "dev tools"}')
     assert (p_unk.hiring_status, p_unk.open_roles) == ("unknown", None)
     assert "hiring_status" in BENCH_PROMPT
+
+
+
+async def test_sliding_rate_limiter_refunds_failed_calls_and_tracks_wait():
+    from app.kb.gemma_profile import SlidingRateLimiter, estimate_tokens
+
+    assert 1500 <= estimate_tokens("x" * 6800) <= 1700
+    lim = SlidingRateLimiter(tpm=3000, rpm=10)
+    ts1, w1 = await lim.acquire(1600)
+    assert w1 < 0.05
+    await lim.release(ts1, 1600)
+    # After releasing failed reservation, another 2000-token call enters immediately without blocking!
+    ts2, w2 = await lim.acquire(2000)
+    assert w2 < 0.05
+    await lim.record_actual(ts2, 2000, 1200)
+    assert sum(t for _, t in lim._events) == 1200
