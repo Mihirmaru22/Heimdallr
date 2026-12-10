@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS kb.gemma_profile (
     description text,
     locations text,
     people text,
+    sector_confidence text,
     prompt_tokens integer,
     reply_tokens integer,
     raw text,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS kb.gemma_profile (
     seconds real,
     labelled_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS sector_confidence text;
 """
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -56,7 +58,8 @@ Return ONLY a single valid JSON object (no commentary) with these exact keys:
   (e.g. "roof repair; waterproofing; solar installation").
 - "serves": semicolon-separated lowercase buyer types served
   (e.g. "commercial buildings; schools"), or null if unclear.
-- "description": concise 1-2 sentence third-person neutral summary (under 35 words).
+- "description": concise 1-2 sentence third-person neutral summary of what the company does
+  (at most 20 words).
 - "locations": semicolon-separated "City, COUNTRY" or branch offices mentioned
   (e.g. "Austin, US; Dallas, US"), or null if none found.
 - "people": semicolon-separated "Full Name (Role)" of executives explicitly named
@@ -352,28 +355,41 @@ async def _run_gemma_items(
     models: list[str],
     api_key: str,
     save_fn,
-    workers_per_model: int = 3,
+    workers_by_model: dict[str, int] | None = None,
+    deadline_wall: float | None = None,
 ) -> list[dict[str, Any]]:
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     for it in items:
         queue.put_nowait(it)
     results: list[dict[str, Any]] = []
     limiters = {m: SlidingRateLimiter(tpm=14_500, rpm=24) for m in models}
+    exhausted: set[str] = set()
+    wmap = workers_by_model or {
+        m: (4 if "26b" in m else 3) for m in models
+    }
     async with httpx.AsyncClient(timeout=90.0) as client:
         async def worker(model: str) -> None:
             limiter = limiters[model]
             while not queue.empty():
+                if model in exhausted or (deadline_wall and time.time() >= deadline_wall):
+                    return
                 try:
                     it = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
                 res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter)
                 res["domain"] = it["domain"]
+                if (res.get("error") or "").startswith("daily limit hit"):
+                    exhausted.add(model)
+                    if any(m not in exhausted for m in models):
+                        queue.put_nowait(it)
+                        queue.task_done()
+                        return
                 save_fn(res)
                 results.append(res)
                 queue.task_done()
 
-        tasks = [worker(m) for m in models for _ in range(max(1, workers_per_model))]
+        tasks = [worker(m) for m in models for _ in range(max(1, wmap.get(m, 3)))]
         await asyncio.gather(*tasks)
     return results
 
@@ -560,6 +576,178 @@ def build_comparison_report(rows: list[dict[str, Any]], use_embeddings: bool = T
     return "\n".join(report)
 
 
+def _save_result(conn, res: dict[str, Any]) -> None:
+    prof: GemmaProfile | None = res.get("profile")
+    conn.execute(
+        """INSERT INTO kb.gemma_profile (
+               domain, model, source, sector, niche, offers, serves, description,
+               locations, people, prompt_tokens, reply_tokens, raw, error, seconds, labelled_at
+           ) VALUES (
+               %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
+           )
+           ON CONFLICT (domain) DO UPDATE SET
+               model = EXCLUDED.model, source = 'gemma',
+               sector = EXCLUDED.sector, niche = EXCLUDED.niche, offers = EXCLUDED.offers,
+               serves = EXCLUDED.serves, description = EXCLUDED.description,
+               locations = EXCLUDED.locations, people = EXCLUDED.people,
+               prompt_tokens = EXCLUDED.prompt_tokens, reply_tokens = EXCLUDED.reply_tokens,
+               raw = EXCLUDED.raw, error = EXCLUDED.error, seconds = EXCLUDED.seconds,
+               labelled_at = now()""",
+        (
+            res["domain"],
+            res["model"],
+            prof.sector if prof else None,
+            prof.niche if prof else None,
+            prof.offers if prof else None,
+            prof.serves if prof else None,
+            prof.description if prof else None,
+            prof.locations if prof else None,
+            prof.people if prof else None,
+            res.get("prompt_tokens"),
+            res.get("reply_tokens"),
+            prof.raw if prof else res.get("raw"),
+            res.get("error"),
+            res.get("seconds"),
+        ),
+    )
+
+
+def select_profile_targets(conn, limit: int = 500, skip_claude: bool = True) -> list[str]:
+    """Select pending real-company homepages (`51-500` in GB/IN/US first) for Gemma extraction."""
+    claude_clause = ""
+    if skip_claude:
+        claude_clause = """
+            AND NOT EXISTS (
+                SELECT 1 FROM kb.teach_label t
+                WHERE t.domain = l.domain AND t.model = 'claude'
+                  AND t.pages_read IS NOT NULL AND t.real_page IS TRUE AND t.error IS NULL
+            )"""
+    rows = conn.execute(
+        f"""SELECT l.domain
+            FROM kb.company_label l
+            JOIN kb.homepage h ON h.domain = l.domain AND h.found
+            LEFT JOIN LATERAL (
+                SELECT iso2, size FROM kb.pdl_company c
+                WHERE c.domain = l.domain ORDER BY c.sector IS NULL LIMIT 1
+            ) p ON true
+            WHERE l.real_page IS TRUE
+              AND NOT EXISTS (
+                  SELECT 1 FROM kb.gemma_profile g
+                  WHERE g.domain = l.domain
+                    AND (g.error IS NULL OR (
+                        g.error NOT LIKE 'HTTP 503%%'
+                        AND g.error NOT LIKE 'HTTP 429%%'
+                        AND g.error NOT LIKE 'ReadTimeout%%'
+                    ))
+              )
+              {claude_clause}
+            ORDER BY (p.iso2 = ANY(ARRAY['GB', 'IN', 'US'])) DESC NULLS LAST,
+                     (coalesce(nullif(regexp_replace(split_part(p.size, '-', 1),
+                         '[^0-9]', '', 'g'), '')::int, 0) BETWEEN 51 AND 500) DESC,
+                     coalesce(nullif(regexp_replace(split_part(p.size, '-', 1),
+                         '[^0-9]', '', 'g'), '')::int, 0) DESC,
+                     l.domain
+            LIMIT %s""",  # noqa: S608
+        (limit,),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def sync_sector_confidence(conn, domains: list[str] | None = None) -> dict[str, int]:
+    """Mark `high confidence` where classifier `sector` == Gemma `sector`, else `review`."""
+    has_sector = conn.execute(
+        """SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'kb' AND table_name = 'company_label' AND column_name = 'sector'"""
+    ).fetchone()
+    if not has_sector:
+        return {"high_confidence": 0, "review": 0}
+    dom_filter = "AND g.domain = ANY(%s)" if domains else ""
+    params = (domains,) if domains else ()
+    conn.execute(
+        f"""UPDATE kb.gemma_profile g
+            SET sector_confidence = CASE
+                WHEN l.sector = g.sector THEN 'high confidence'
+                ELSE 'review'
+            END
+            FROM kb.company_label l
+            WHERE l.domain = g.domain
+              AND g.error IS NULL
+              AND g.sector IS NOT NULL
+              AND l.sector IS NOT NULL
+              {dom_filter}""",  # noqa: S608
+        params,
+    )
+    rows = conn.execute(
+        f"""SELECT sector_confidence, count(*)
+            FROM kb.gemma_profile g
+            WHERE g.error IS NULL AND sector_confidence IS NOT NULL {dom_filter}
+            GROUP BY 1""",  # noqa: S608
+        params,
+    ).fetchall()
+    counts = dict(rows)
+    return {
+        "high_confidence": int(counts.get("high confidence", 0)),
+        "review": int(counts.get("review", 0)),
+    }
+
+
+def _ist_deadline(stop_ist: str | None) -> float | None:
+    if not stop_ist:
+        return None
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    ist = ZoneInfo("Asia/Kolkata")
+    hh, mm = (int(x) for x in stop_ist.split(":"))
+    now = datetime.now(ist)
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target.timestamp()
+
+
+def run_gemma_profiles(
+    conn,
+    *,
+    limit: int = 500,
+    models: list[str] | None = None,
+    skip_claude: bool = True,
+    stop_ist: str | None = None,
+) -> dict[str, Any]:
+    """Run isolated Gemma 4 extraction on real company pages (26b preferred)."""
+    s = get_settings()
+    api_key = s.google_ai_api_key.get_secret_value().strip()
+    if not api_key:
+        raise RuntimeError("WEBDATA_GOOGLE_AI_API_KEY is not configured")
+    chosen = [m.strip() for m in (models or ["gemma-4-26b-a4b-it", "gemma-4-31b-it"]) if m.strip()]
+    conn.execute(SCHEMA_SQL)
+    domains = select_profile_targets(conn, limit=limit, skip_claude=skip_claude)
+    items = _load_company_inputs(conn, domains)
+    t0 = time.monotonic()
+    res_list: list[dict[str, Any]] = []
+    if items:
+        res_list = asyncio.run(
+            _run_gemma_items(
+                items,
+                chosen,
+                api_key,
+                lambda res: _save_result(conn, res),
+                deadline_wall=_ist_deadline(stop_ist),
+            )
+        )
+    conf = sync_sector_confidence(conn, domains=domains)
+    per_model = Counter(r["model"] for r in res_list if not r.get("error"))
+    return {
+        "selected": len(domains),
+        "processed": len(res_list),
+        "succeeded": sum(1 for r in res_list if not r.get("error")),
+        "errors": sum(1 for r in res_list if r.get("error")),
+        "per_model": dict(per_model),
+        "sector_confidence": conf,
+        "elapsed_s": round(time.monotonic() - t0, 1),
+    }
+
+
 def run_benchmark(
     conn,
     *,
@@ -575,7 +763,7 @@ def run_benchmark(
         raise RuntimeError("WEBDATA_GOOGLE_AI_API_KEY is not configured")
     models = [m for m in s.google_models if m.startswith("gemma-")]
     if not models:
-        models = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+        models = ["gemma-4-26b-a4b-it", "gemma-4-31b-it"]
 
     conn.execute(SCHEMA_SQL)
     domains = select_benchmark_domains(conn, limit=limit, seed=seed)
@@ -589,44 +777,9 @@ def run_benchmark(
     pending_domains = [d for d in domains if d not in done]
     items = _load_company_inputs(conn, pending_domains)
 
-    def save_result(res: dict[str, Any]) -> None:
-        prof: GemmaProfile | None = res.get("profile")
-        conn.execute(
-            """INSERT INTO kb.gemma_profile (
-                   domain, model, source, sector, niche, offers, serves, description,
-                   locations, people, prompt_tokens, reply_tokens, raw, error, seconds, labelled_at
-               ) VALUES (
-                   %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
-               )
-               ON CONFLICT (domain) DO UPDATE SET
-                   model = EXCLUDED.model, source = 'gemma',
-                   sector = EXCLUDED.sector, niche = EXCLUDED.niche, offers = EXCLUDED.offers,
-                   serves = EXCLUDED.serves, description = EXCLUDED.description,
-                   locations = EXCLUDED.locations, people = EXCLUDED.people,
-                   prompt_tokens = EXCLUDED.prompt_tokens, reply_tokens = EXCLUDED.reply_tokens,
-                   raw = EXCLUDED.raw, error = EXCLUDED.error, seconds = EXCLUDED.seconds,
-                   labelled_at = now()""",
-            (
-                res["domain"],
-                res["model"],
-                prof.sector if prof else None,
-                prof.niche if prof else None,
-                prof.offers if prof else None,
-                prof.serves if prof else None,
-                prof.description if prof else None,
-                prof.locations if prof else None,
-                prof.people if prof else None,
-                res.get("prompt_tokens"),
-                res.get("reply_tokens"),
-                prof.raw if prof else res.get("raw"),
-                res.get("error"),
-                res.get("seconds"),
-            ),
-        )
-
     t0 = time.monotonic()
     if items:
-        asyncio.run(_run_gemma_items(items, models, api_key, save_result))
+        asyncio.run(_run_gemma_items(items, models, api_key, lambda res: _save_result(conn, res)))
 
     paired = conn.execute(
         """SELECT t.domain, g.model,

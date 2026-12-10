@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.kb.gemma_profile import (
+    BENCH_PROMPT,
     SCHEMA_SQL,
     build_comparison_report,
     extract_reply_text,
@@ -114,3 +115,8 @@ def test_build_comparison_report_scores_sector_locations_and_people():
     assert "`gemma-4-31b-it`" in md
     assert "`gemma-4-26b-a4b-it`" in md
     assert "extra when Sonnet empty: 1" in md
+
+
+def test_prompt_caps_description_words_and_keeps_sector_confidence_schema():
+    assert "at most 20 words" in BENCH_PROMPT
+    assert "sector_confidence text" in SCHEMA_SQL
