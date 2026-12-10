@@ -120,3 +120,24 @@ def test_build_comparison_report_scores_sector_locations_and_people():
 def test_prompt_caps_description_words_and_keeps_sector_confidence_schema():
     assert "at most 20 words" in BENCH_PROMPT
     assert "sector_confidence text" in SCHEMA_SQL
+
+
+
+def test_gemma_profile_parses_hiring_status_and_preserves_existing_rows():
+    p_open = parse_gemma_profile(
+        '{"sector": "Technology", "niche": "dev tools", "offers": "ci", "serves": "engineers", '
+        '"description": "CI platform.", "hiring_status": "open_roles", "open_roles": 4, '
+        '"job_ads": "Backend Engineer; SRE"}'
+    )
+    assert (p_open.hiring_status, p_open.open_roles) == ("open_roles", 4)
+    assert p_open.job_ads == "Backend Engineer; SRE"
+
+    p_zero = parse_gemma_profile(
+        '{"sector": "Technology", "niche": "dev tools", "offers": "ci", "serves": "engineers", '
+        '"description": "CI platform.", "hiring_status": "no_open_roles", "open_roles": 0, "job_ads": null}'
+    )
+    assert (p_zero.hiring_status, p_zero.open_roles, p_zero.job_ads) == ("no_open_roles", 0, None)
+
+    p_unk = parse_gemma_profile('{"sector": "Technology", "niche": "dev tools"}')
+    assert (p_unk.hiring_status, p_unk.open_roles) == ("unknown", None)
+    assert "hiring_status" in BENCH_PROMPT

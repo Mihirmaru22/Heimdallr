@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS kb.gemma_profile (
     labelled_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS sector_confidence text;
+ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS hiring_status text;
+ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS open_roles integer;
+ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS job_ads text;
 """
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -64,6 +67,11 @@ Return ONLY a single valid JSON object (no commentary) with these exact keys:
   (e.g. "Austin, US; Dallas, US"), or null if none found.
 - "people": semicolon-separated "Full Name (Role)" of executives explicitly named
   (e.g. "Jane Doe (CEO); John Smith (Director)"), or null if none named.
+- "hiring_status": "open_roles" if careers/job text lists open jobs, "no_open_roles" if careers
+  page states no openings, else "unknown".
+- "open_roles": integer count of listed open positions (0 if no_open_roles), or null if "unknown".
+- "job_ads": semicolon-separated job titles listed
+  (e.g. "Backend Engineer; Account Executive"), or null if none.
 
 Only state facts supported by the provided text.
 
@@ -81,6 +89,29 @@ class GemmaProfile:
     locations: str | None
     people: str | None
     raw: str
+    hiring_status: str = "unknown"
+    open_roles: int | None = None
+    job_ads: str | None = None
+
+
+def normalize_hiring_fields(
+    raw_status: Any, raw_count: Any, raw_ads: Any
+) -> tuple[str, int | None, str | None]:
+    """Normalize Gemma hiring outputs strictly into (open_roles|no_open_roles|unknown, count, job_ads)."""
+    ads = _clean_text(raw_ads)
+    count: int | None = None
+    if isinstance(raw_count, (int, float)) and not isinstance(raw_count, bool) and raw_count >= 0:
+        count = int(raw_count)
+    elif isinstance(raw_count, str) and raw_count.strip().isdigit():
+        count = int(raw_count.strip())
+    st = str(raw_status or "").strip().lower().replace(" ", "_").replace("-", "_")
+    if count is not None and count > 0:
+        return "open_roles", count, ads
+    if st == "open_roles" or ads:
+        return "open_roles", count if (count is not None and count > 0) else None, ads
+    if st in ("no_open_roles", "none", "not_hiring") or count == 0 and st != "unknown":
+        return "no_open_roles", 0, None
+    return "unknown", None, None
 
 
 def _clean_text(val: Any) -> str | None:
@@ -126,6 +157,9 @@ def parse_gemma_profile(raw: str) -> GemmaProfile:
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("Gemma output JSON is not an object")
+    h_status, h_count, h_ads = normalize_hiring_fields(
+        data.get("hiring_status"), data.get("open_roles"), data.get("job_ads")
+    )
     return GemmaProfile(
         sector=canonical_sector(data.get("sector")),
         niche=_clean_text(data.get("niche")),
@@ -135,6 +169,9 @@ def parse_gemma_profile(raw: str) -> GemmaProfile:
         locations=_clean_text(data.get("locations")),
         people=_clean_text(data.get("people")),
         raw=raw,
+        hiring_status=h_status,
+        open_roles=h_count,
+        job_ads=h_ads,
     )
 
 
@@ -151,13 +188,13 @@ def build_company_prompt(
     blocks = [f"HOMEPAGE:\n{homepage}"]
     if tail and tail not in homepage:
         blocks.append(f"HOMEPAGE FOOTER:\n{tail}")
-    for kind in ("about", "offers", "team", "contact"):
+    for kind in ("about", "offers", "team", "contact", "careers", "job"):
         items = extra_pages.get(kind) or []
         if items:
-            cap = PROFILE_PAGE_CHARS.get(kind, 800)
+            cap = 900 if kind == "careers" else (700 if kind == "job" else PROFILE_PAGE_CHARS.get(kind, 800))
             joined = " | ".join(items)[:cap]
             blocks.append(f"{kind.upper()} PAGE:\n{joined}")
-    pages_text = "\n\n".join(blocks)[:7200]
+    pages_text = "\n\n".join(blocks)[:8400]
     return BENCH_PROMPT.format(
         sectors=", ".join(f'"{s}"' for s in SECTOR_LIST),
         name=name or domain,
@@ -581,18 +618,23 @@ def _save_result(conn, res: dict[str, Any]) -> None:
     conn.execute(
         """INSERT INTO kb.gemma_profile (
                domain, model, source, sector, niche, offers, serves, description,
-               locations, people, prompt_tokens, reply_tokens, raw, error, seconds, labelled_at
+               locations, people, hiring_status, open_roles, job_ads,
+               prompt_tokens, reply_tokens, raw, error, seconds, labelled_at
            ) VALUES (
-               %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
+               %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
            )
            ON CONFLICT (domain) DO UPDATE SET
                model = EXCLUDED.model, source = 'gemma',
                sector = EXCLUDED.sector, niche = EXCLUDED.niche, offers = EXCLUDED.offers,
                serves = EXCLUDED.serves, description = EXCLUDED.description,
                locations = EXCLUDED.locations, people = EXCLUDED.people,
+               hiring_status = EXCLUDED.hiring_status,
+               open_roles = EXCLUDED.open_roles,
+               job_ads = EXCLUDED.job_ads,
                prompt_tokens = EXCLUDED.prompt_tokens, reply_tokens = EXCLUDED.reply_tokens,
                raw = EXCLUDED.raw, error = EXCLUDED.error, seconds = EXCLUDED.seconds,
-               labelled_at = now()""",
+               labelled_at = now()
+           WHERE kb.gemma_profile.error IS NOT NULL""",
         (
             res["domain"],
             res["model"],
@@ -603,6 +645,9 @@ def _save_result(conn, res: dict[str, Any]) -> None:
             prof.description if prof else None,
             prof.locations if prof else None,
             prof.people if prof else None,
+            prof.hiring_status if prof else None,
+            prof.open_roles if prof else None,
+            prof.job_ads if prof else None,
             res.get("prompt_tokens"),
             res.get("reply_tokens"),
             prof.raw if prof else res.get("raw"),
