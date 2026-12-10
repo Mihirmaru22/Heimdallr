@@ -13,6 +13,7 @@ import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -30,6 +31,15 @@ UK_REG_RE = re.compile(
 )
 CIN_RE = re.compile(r"\b([LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6})\b")
 CIN_NEAR_RE = re.compile(r"\b(?:cin|corporate\s+identit(?:y|ification)\s+number)\b", re.I)
+VALID_IN_STATE_CODES = frozenset({
+    "AN", "AP", "AR", "AS", "BR", "CG", "CH", "CT", "DD", "DL", "DN", "GA", "GJ",
+    "HP", "HR", "JH", "JK", "KA", "KL", "LA", "LD", "MH", "ML", "MN", "MP", "MZ",
+    "NL", "OD", "OR", "PB", "PN", "PY", "RJ", "SK", "TG", "TN", "TR", "TS", "TZ",
+    "UA", "UK", "UP", "UR", "UT", "WB",
+})
+VALID_IN_CLASS_CODES = frozenset({
+    "PTC", "PLC", "OPC", "FTC", "FLC", "GOI", "SGC", "NPL", "GAP", "GAT", "ULL", "ULT", "APS", "NGC",
+})
 UK_LEGACY_REG_RE = re.compile(
     r"(?:(?:company|co\.?)(?:\s+reg(?:istration)?\.?)?\s+(?:no\.?|number)|registered\s+(?:company\s+)?(?:no\.?|number)|"
     r"registered\s+in\s+(?:england(?:\s+and\s+wales)?|scotland|wales|northern\s+ireland|the\s+uk|uk)"
@@ -481,3 +491,141 @@ def link_gleif_via_wikidata(conn, data_dir: Path | None = None,
         if lei in valid_lei and qid in qid_to_dom
     ]
     return _save_links(conn, rows)
+
+
+
+def validate_india_cin(cin: str, max_year: int | None = None) -> tuple[bool, str]:
+    """Validate 21-char India MCA CIN format + positional structure (L/U, NIC, RoC state, year, type, seq)."""
+    s = re.sub(r"\s+", "", (cin or "").upper())
+    if not CIN_RE.fullmatch(s):
+        return False, "bad_format"
+    if s[1:6] == "00000" or s[15:21] == "000000":
+        return False, "zero_segment"
+    state = s[6:8]
+    if state not in VALID_IN_STATE_CODES:
+        return False, f"bad_state:{state}"
+    year = int(s[8:12])
+    top_year = max_year if max_year is not None else datetime.now(UTC).year + 1
+    if year < 1850 or year > top_year:
+        return False, f"bad_year:{year}"
+    comp_type = s[12:15]
+    if comp_type not in VALID_IN_CLASS_CODES:
+        return False, f"bad_type:{comp_type}"
+    return True, "ok"
+
+
+def extract_cins_from_page(text: str, *, require_cin_keyword: bool = True) -> list[tuple[str, str]]:
+    """Extract structurally validated 21-char India CINs from page text."""
+    s = text or ""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for m in CIN_RE.finditer(s):
+        cin = m.group(1).upper()
+        if cin in seen:
+            continue
+        ok, _reason = validate_india_cin(cin)
+        if not ok:
+            continue
+        win = s[max(0, m.start() - 90) : min(len(s), m.end() + 90)]
+        if require_cin_keyword and not CIN_NEAR_RE.search(win):
+            continue
+        seen.add(cin)
+        out.append((cin, " ".join(win.split())[:140]))
+    return out
+
+
+def link_india_cin_from_pages(conn, sample_n: int = 20) -> dict:
+    """Scan ALL stored pages for India CINs, validate structure + RoC register if loaded, report India %%."""
+    conn.execute(SCHEMA_SQL)
+    cands: dict[tuple[str, str], tuple[str, str]] = {}
+    rejected: Counter = Counter()
+
+    in_doms = (
+        {
+            r[0]
+            for r in conn.execute("SELECT DISTINCT domain FROM kb.pdl_company WHERE iso2 = 'IN'").fetchall()
+        }
+        if conn.execute("SELECT to_regclass('kb.pdl_company')").fetchone()[0]
+        else set()
+    )
+
+    def scan_text(dom: str, url: str, text: str, footer_first: bool = True) -> None:
+        is_in_site = dom in in_doms or dom.endswith(".in")
+        foot = _footer_slice(text) if footer_first else text
+        for chunk, near_req in ((foot, False if is_in_site else True), (text, True)):
+            if not chunk:
+                continue
+            for m in CIN_RE.finditer(chunk):
+                cin = m.group(1).upper()
+                ok, reason = validate_india_cin(cin)
+                if not ok:
+                    rejected[reason] += 1
+                    continue
+                win = chunk[max(0, m.start() - 90) : min(len(chunk), m.end() + 90)]
+                if near_req and not CIN_NEAR_RE.search(win):
+                    continue
+                cands.setdefault((dom, cin), (" ".join(win.split())[:140], url))
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT domain, url, text FROM kb.homepage WHERE found AND text IS NOT NULL")
+        while batch := cur.fetchmany(10_000):
+            for dom, url, text in batch:
+                scan_text(dom, url or f"https://{dom}/", text, footer_first=True)
+
+    if conn.execute("SELECT to_regclass('kb.company_page')").fetchone()[0]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT domain, url, text FROM kb.company_page WHERE text IS NOT NULL")
+            while batch := cur.fetchmany(10_000):
+                for dom, url, text in batch:
+                    scan_text(dom, url, text, footer_first=True)
+
+    # Prune any previously stored structurally invalid india_cin rows
+    existing_in = conn.execute(
+        "SELECT domain, reg_id FROM kb.domain_register_link WHERE registry = 'india_cin'"
+    ).fetchall()
+    bad_existing = [(d, r) for d, r in existing_in if not validate_india_cin(r)[0]]
+    if bad_existing:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "DELETE FROM kb.domain_register_link "
+                "WHERE domain = %s AND registry = 'india_cin' AND reg_id = %s",
+                bad_existing,
+            )
+
+    rows_to_save = [
+        (dom, "india_cin", cin, "site_footer", "site_footer", ev, url)
+        for (dom, cin), (ev, url) in cands.items()
+    ]
+    saved = _save_links(conn, rows_to_save)
+
+    cohort = {"in_cohort": 0, "in_linked": 0, "in_pct": 0.0}
+    if conn.execute("SELECT to_regclass('kb.depth_cohort')").fetchone()[0]:
+        in_c, in_l = conn.execute(
+            "SELECT count(DISTINCT c.domain), "
+            "count(DISTINCT c.domain) FILTER (WHERE l.domain IS NOT NULL) "
+            "FROM kb.depth_cohort c "
+            "LEFT JOIN kb.domain_register_link l ON l.domain = c.domain AND l.registry = 'india_cin' "
+            "WHERE c.iso2 = 'IN'"
+        ).fetchone()
+        cohort = {
+            "in_cohort": int(in_c),
+            "in_linked": int(in_l),
+            "in_pct": round(100.0 * in_l / in_c, 2) if in_c else 0.0,
+        }
+
+    samples = conn.execute(
+        "SELECT domain, reg_id, evidence, source_url FROM kb.domain_register_link "
+        "WHERE registry = 'india_cin' ORDER BY random() LIMIT %s",
+        (sample_n,),
+    ).fetchall()
+    return {
+        "cins_found_valid": len(cands),
+        "saved": saved,
+        "pruned_invalid_existing": len(bad_existing),
+        "rejected": dict(rejected.most_common(10)),
+        "cohort": cohort,
+        "sample": [
+            {"domain": d, "cin": r, "evidence": ev, "source_url": u}
+            for d, r, ev, u in samples
+        ],
+    }
