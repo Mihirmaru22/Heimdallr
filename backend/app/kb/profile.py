@@ -146,7 +146,7 @@ def refresh_company_profile(conn) -> dict[str, int]:
             SELECT DISTINCT ON (domain) domain, reg_id AS company_number, link_method, source_url
             FROM kb.domain_register_link
             WHERE registry = 'uk_company'
-            ORDER BY domain, (link_method = 'reg_number_on_site') DESC, reg_id
+            ORDER BY domain, (link_method IN ('site_footer', 'reg_number_on_site')) DESC, reg_id
         ),
         gl_link AS (
             SELECT DISTINCT ON (domain) domain, reg_id AS lei, link_method, source_url

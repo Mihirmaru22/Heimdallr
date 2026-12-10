@@ -21,25 +21,46 @@ from app.kb.companies_house import name_key
 from app.kb.sp500 import WIKIDATA_SPARQL
 
 UK_REG_RE = re.compile(
+    r"(?:(?:company|co\.?)(?:\s+reg(?:istration)?\.?)?\s+(?:no\.?|number)|"
+    r"registered\s+(?:company\s+)?(?:no\.?|number)|registration\s+number|"
+    r"registered\s+in\s+(?:england(?:\s+and\s+wales)?|scotland|wales|northern\s+ireland|the\s+uk|uk)"
+    r"[^0-9A-Z]{0,40}(?:company\s+)?(?:no\.?|number|with\s+number|registration)?)\s*[:.#-]?\s*"
+    r"((?:SC|NI|OC)\d{6}|\d{8})\b",
+    re.I,
+)
+CIN_RE = re.compile(r"\b([LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6})\b")
+CIN_NEAR_RE = re.compile(r"\b(?:cin|corporate\s+identit(?:y|ification)\s+number)\b", re.I)
+UK_LEGACY_REG_RE = re.compile(
     r"(?:(?:company|co\.?)(?:\s+reg(?:istration)?\.?)?\s+(?:no\.?|number)|registered\s+(?:company\s+)?(?:no\.?|number)|"
     r"registered\s+in\s+(?:england(?:\s+and\s+wales)?|scotland|wales|northern\s+ireland|the\s+uk|uk)"
     r"[^0-9A-Z]{0,35}(?:company\s+)?(?:no\.?|number|with\s+number|registration)?)\s*[:.#-]?\s*"
     r"((?:SC|NI|OC|SO|NC|R0)\d{6}|\d{7,8})\b",
     re.I,
 )
-CIN_RE = re.compile(r"\b([LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6})\b")
+SEC_CIK_URL_RE = re.compile(
+    r'''https?://[^\s<>'"]*sec\.gov/[^\s<>'"]*?(?:[?&]CIK=0*(\d{4,10})|/edgar/(?:data|browse)/0*(\d{4,10}))\b''',
+    re.I,
+)
+REG_NOISE_WORDS = frozenset({
+    "ltd", "limited", "plc", "inc", "incorporated", "corp", "corporation", "llc", "llp",
+    "pvt", "private", "the", "services", "service", "solutions", "solution", "group",
+    "holdings", "holding", "uk", "india", "usa", "international", "management", "consulting",
+    "partners", "associates", "systems", "technologies", "technology", "enterprises",
+})
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS kb.domain_register_link (
     domain text NOT NULL,
-    registry text NOT NULL,       -- uk_company, gleif, india_cin
-    reg_id text NOT NULL,         -- UK company_number, LEI, or Indian CIN
-    link_method text NOT NULL,    -- reg_number_on_site, name_key+postcode, wikidata_lei
+    registry text NOT NULL,       -- uk_company, gleif, india_cin, sec_cik
+    reg_id text NOT NULL,         -- UK company_number, LEI, Indian CIN, or 10-digit SEC CIK
+    link_method text NOT NULL,    -- site_footer, reg_number_on_site, name_key+postcode, wikidata_lei
+    source text,                  -- provenance tag e.g. site_footer
     evidence text,
     source_url text NOT NULL,
     linked_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (domain, registry, reg_id)
 );
+ALTER TABLE kb.domain_register_link ADD COLUMN IF NOT EXISTS source text;
 CREATE INDEX IF NOT EXISTS domain_register_link_reg_idx ON kb.domain_register_link (registry, reg_id);
 """
 
@@ -55,10 +76,11 @@ def norm_postcode(raw: str | None) -> str:
 
 
 def extract_register_ids(text: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Return ([(uk_number, snippet)], [(cin, snippet)]) found explicitly in page text."""
+    """Return `([(uk_no, snip)], [(cin, snip)])` found explicitly in page text."""
+    s = text or ""
     uk_out: list[tuple[str, str]] = []
     seen_uk: set[str] = set()
-    for m in UK_REG_RE.finditer(text or ""):
+    for m in UK_LEGACY_REG_RE.finditer(s):
         num = norm_uk_number(m.group(1))
         if num and num not in seen_uk:
             seen_uk.add(num)
@@ -66,12 +88,68 @@ def extract_register_ids(text: str) -> tuple[list[tuple[str, str]], list[tuple[s
 
     cin_out: list[tuple[str, str]] = []
     seen_cin: set[str] = set()
-    for m in CIN_RE.finditer(text or ""):
+    for m in CIN_RE.finditer(s):
+        win = s[max(0, m.start() - 80) : min(len(s), m.end() + 80)]
+        if not CIN_NEAR_RE.search(win):
+            continue
         cin = m.group(1).upper()
         if cin not in seen_cin:
             seen_cin.add(cin)
-            cin_out.append((cin, cin))
+            cin_out.append((cin, " ".join(win.split())[:140]))
     return uk_out, cin_out
+
+
+def extract_footer_register_ids(
+    text: str,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Extract strict 8-char UK Co No, near-CIN India CIN, and sec.gov CIK link from page text."""
+    s = text or ""
+    uk_out: list[tuple[str, str]] = []
+    seen_uk: set[str] = set()
+    for m in UK_REG_RE.finditer(s):
+        num = norm_uk_number(m.group(1))
+        if num and num not in seen_uk:
+            seen_uk.add(num)
+            uk_out.append((num, " ".join(m.group(0).split())[:140]))
+
+    _, cin_out = extract_register_ids(s)
+    sec_out: list[tuple[str, str]] = []
+    seen_sec: set[str] = set()
+    for m in SEC_CIK_URL_RE.finditer(s):
+        raw_digits = m.group(1) or m.group(2) or ""
+        if raw_digits.isdigit():
+            cik10 = raw_digits.zfill(10)
+            if cik10 not in seen_sec:
+                seen_sec.add(cik10)
+                sec_out.append((cik10, m.group(0)[:140]))
+    return uk_out, cin_out, sec_out
+
+
+def _reg_tokens(name: str) -> list[str]:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).split()
+    return [t for t in cleaned if len(t) >= 3 and t not in REG_NOISE_WORDS]
+
+
+def names_roughly_match(reg_name: str, company_names: Sequence[str], domain: str) -> bool:
+    """Confirm register entity name roughly matches the domain or its known company names."""
+    rk = name_key(reg_name or "")
+    if len(rk) < 3:
+        return False
+    r_toks = set(_reg_tokens(reg_name))
+    dom_stem = re.sub(r"[^a-z0-9]", "", (domain or "").split(".")[0].lower())
+    if len(dom_stem) >= 4 and (dom_stem in rk or rk in dom_stem):
+        return True
+    for cname in company_names:
+        if not cname:
+            continue
+        ck = name_key(cname)
+        if len(ck) >= 4 and (rk == ck or (len(rk) >= 5 and (rk in ck or ck in rk))):
+            return True
+        c_toks = set(_reg_tokens(cname))
+        overlap = r_toks & c_toks
+        if len(overlap) >= 2 or (len(overlap) == 1 and (len(r_toks) <= 2 or any(len(t) >= 5 for t in overlap))):
+            return True
+    return False
 
 
 def parse_wikidata_lei_rows(bindings: Sequence[dict]) -> dict[str, str]:
@@ -88,70 +166,171 @@ def parse_wikidata_lei_rows(bindings: Sequence[dict]) -> dict[str, str]:
 def _save_links(conn, rows: Sequence[tuple]) -> int:
     if not rows:
         return 0
+    normed = [
+        (r[0], r[1], r[2], r[3], r[3], r[4], r[5]) if len(r) == 6 else r
+        for r in rows
+    ]
     with conn.cursor() as cur:
         cur.executemany(
-            """INSERT INTO kb.domain_register_link (domain, registry, reg_id, link_method, evidence, source_url)
-               VALUES (%s, %s, %s, %s, %s, %s)
+            """INSERT INTO kb.domain_register_link
+                   (domain, registry, reg_id, link_method, source, evidence, source_url)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (domain, registry, reg_id) DO UPDATE SET
                    link_method = EXCLUDED.link_method,
+                   source = COALESCE(EXCLUDED.source, kb.domain_register_link.source),
                    evidence = EXCLUDED.evidence,
                    source_url = EXCLUDED.source_url,
                    linked_at = now()""",
-            rows,
+            normed,
         )
-    return len(rows)
+    return len(normed)
 
 
-def link_from_crawled_pages(conn) -> dict[str, int]:
-    """Extract explicit UK company numbers & Indian CINs from homepage & subpage text and validate vs registers."""
+def _footer_slice(text: str) -> str:
+    if not text:
+        return ""
+    idx = text.rfind("[END]")
+    if idx >= 0:
+        return text[max(0, idx - 2200) :]
+    return text[-2500:] if len(text) > 2500 else text
+
+
+def link_from_crawled_pages(conn, sample_n: int = 20) -> dict:
+    """Extract UK Co No, India CIN (near CIN), and SEC CIK links from site footers & pages,
+    validating both existence in the official register and rough company name match before saving."""
     conn.execute(SCHEMA_SQL)
     uk_cands: dict[tuple[str, str], tuple[str, str]] = {}
     cin_cands: dict[tuple[str, str], tuple[str, str]] = {}
+    sec_cands: dict[tuple[str, str], tuple[str, str]] = {}
+    site_names: dict[str, list[str]] = defaultdict(list)
 
-    for dom, url, text in conn.execute(
-        "SELECT domain, url, text FROM kb.homepage WHERE found AND text IS NOT NULL"
-    ).fetchall():
-        uk_hits, cin_hits = extract_register_ids(text)
-        for num, ev in uk_hits:
-            uk_cands.setdefault((dom, num), (ev, url or f"https://{dom}/"))
-        for cin, ev in cin_hits:
-            cin_cands.setdefault((dom, cin), (ev, url or f"https://{dom}/"))
-
+    # Scan legal/footer sections of kb.company_page first (terms, privacy, imprint, contact, about)
     if conn.execute("SELECT to_regclass('kb.company_page')").fetchone()[0]:
-        for dom, url, text in conn.execute(
-            "SELECT domain, url, text FROM kb.company_page WHERE text IS NOT NULL"
-        ).fetchall():
-            uk_hits, cin_hits = extract_register_ids(text)
-            for num, ev in uk_hits:
-                uk_cands.setdefault((dom, num), (ev, url))
-            for cin, ev in cin_hits:
-                cin_cands.setdefault((dom, cin), (ev, url))
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT domain, url, text FROM kb.company_page "
+                "WHERE text IS NOT NULL "
+                "  AND (kind IN ('contact', 'about', 'security') "
+                "       OR url ~* '(terms|privacy|imprint|impressum|legal|contact|about)')"
+            )
+            while batch := cur.fetchmany(10_000):
+                for dom, url, text in batch:
+                    uk_h, cin_h, sec_h = extract_footer_register_ids(text)
+                    for num, ev in uk_h:
+                        uk_cands.setdefault((dom, num), (ev, url))
+                    for cin, ev in cin_h:
+                        cin_cands.setdefault((dom, cin), (ev, url))
+                    for cik10, ev in sec_h:
+                        sec_cands.setdefault((dom, cik10), (ev, url))
 
-    # Validate UK numbers strictly against kb.uk_company so random 8-digit numbers never enter links.
-    uk_nums = sorted({num for _, num in uk_cands})
+    with conn.cursor() as cur:
+        cur.execute("SELECT domain, url, title, text FROM kb.homepage WHERE found AND text IS NOT NULL")
+        while batch := cur.fetchmany(10_000):
+            for dom, url, title, text in batch:
+                if title:
+                    site_names[dom].append(re.split(r"\s+[|\-–—:]\s+", title, maxsplit=1)[0])
+                foot = _footer_slice(text)
+                uk_h, cin_h, sec_h = extract_footer_register_ids(foot)
+                if not (uk_h or cin_h or sec_h) and len(text) > len(foot):
+                    uk_h, cin_h, sec_h = extract_footer_register_ids(text)
+                for num, ev in uk_h:
+                    uk_cands.setdefault((dom, num), (ev, url or f"https://{dom}/"))
+                for cin, ev in cin_h:
+                    cin_cands.setdefault((dom, cin), (ev, url or f"https://{dom}/"))
+                for cik10, ev in sec_h:
+                    sec_cands.setdefault((dom, cik10), (ev, url or f"https://{dom}/"))
+
+    all_doms = sorted({d for d, _ in (*uk_cands, *cin_cands, *sec_cands)})
+    if all_doms and conn.execute("SELECT to_regclass('kb.pdl_company')").fetchone()[0]:
+        for dom, cname in conn.execute(
+            "SELECT DISTINCT domain, name FROM kb.pdl_company WHERE domain = ANY(%s) AND name IS NOT NULL",
+            (all_doms,),
+        ).fetchall():
+            site_names[dom].append(cname)
+
+    counts: dict[str, int] = {
+        "uk_found": len(uk_cands),
+        "cin_found": len(cin_cands),
+        "sec_found": len(sec_cands),
+        "rejected_missing": 0,
+        "rejected_name_mismatch": 0,
+    }
+    validated_rows: list[tuple] = []
+    preview_rows: list[dict] = []
+
+    # 1. Validate UK numbers vs kb.uk_company
+    uk_nums = sorted({n for _, n in uk_cands})
     has_uk = bool(conn.execute("SELECT to_regclass('kb.uk_company')").fetchone()[0])
-    valid_uk = (
-        {
-            r[0]
-            for r in conn.execute(
-                "SELECT company_number FROM kb.uk_company WHERE company_number = ANY(%s)", (uk_nums,)
+    uk_map = (
+        dict(
+            conn.execute(
+                "SELECT company_number, name FROM kb.uk_company WHERE company_number = ANY(%s)", (uk_nums,)
             ).fetchall()
-        }
+        )
         if uk_nums and has_uk
-        else set()
+        else {}
     )
-    uk_rows = [
-        (dom, "uk_company", num, "reg_number_on_site", ev, url)
-        for (dom, num), (ev, url) in uk_cands.items()
-        if num in valid_uk
-    ]
-    cin_rows = [
-        (dom, "india_cin", cin, "reg_number_on_site", ev, url)
-        for (dom, cin), (ev, url) in cin_cands.items()
-    ]
+    for (dom, num), (ev, url) in uk_cands.items():
+        rname = uk_map.get(num)
+        if not rname:
+            counts["rejected_missing"] += 1
+            continue
+        if not names_roughly_match(rname, site_names.get(dom, ()), dom):
+            counts["rejected_name_mismatch"] += 1
+            continue
+        validated_rows.append((dom, "uk_company", num, "site_footer", "site_footer", ev, url))
+        preview_rows.append({"domain": dom, "registry": "uk_company", "reg_id": num, "reg_name": rname, "url": url})
+    counts["uk_validated"] = sum(1 for r in validated_rows if r[1] == "uk_company")
+
+    # 2. Validate India CIN vs kb.in_company (only when register is loaded)
+    cins = sorted({n for _, n in cin_cands})
+    has_in = bool(conn.execute("SELECT to_regclass('kb.in_company')").fetchone()[0])
+    in_map = (
+        dict(
+            conn.execute("SELECT cin, name FROM kb.in_company WHERE cin = ANY(%s)", (cins,)).fetchall()
+        )
+        if cins and has_in
+        else {}
+    )
+    for (dom, cin), (ev, url) in cin_cands.items():
+        rname = in_map.get(cin)
+        if not rname:
+            counts["rejected_missing"] += 1
+            continue
+        if not names_roughly_match(rname, site_names.get(dom, ()), dom):
+            counts["rejected_name_mismatch"] += 1
+            continue
+        validated_rows.append((dom, "india_cin", cin, "site_footer", "site_footer", ev, url))
+        preview_rows.append({"domain": dom, "registry": "india_cin", "reg_id": cin, "reg_name": rname, "url": url})
+    counts["cin_validated"] = sum(1 for r in validated_rows if r[1] == "india_cin")
+
+    # 3. Validate SEC CIK links vs kb.sec_company
+    ciks = sorted({int(n) for _, n in sec_cands})
+    has_sec = bool(conn.execute("SELECT to_regclass('kb.sec_company')").fetchone()[0])
+    sec_map = (
+        dict(
+            conn.execute("SELECT cik, name FROM kb.sec_company WHERE cik = ANY(%s)", (ciks,)).fetchall()
+        )
+        if ciks and has_sec
+        else {}
+    )
+    for (dom, cik10), (ev, url) in sec_cands.items():
+        rname = sec_map.get(int(cik10))
+        if not rname:
+            counts["rejected_missing"] += 1
+            continue
+        if not names_roughly_match(rname, site_names.get(dom, ()), dom):
+            counts["rejected_name_mismatch"] += 1
+            continue
+        validated_rows.append((dom, "sec_cik", cik10, "site_footer", "site_footer", ev, url))
+        preview_rows.append({"domain": dom, "registry": "sec_cik", "reg_id": cik10, "reg_name": rname, "url": url})
+    counts["sec_validated"] = sum(1 for r in validated_rows if r[1] == "sec_cik")
+
+    counts["stored"] = _save_links(conn, validated_rows)
+    preview_rows.sort(key=lambda x: f"{x['domain']}:{x['reg_id']}")
     return {
-        "uk_from_pages": _save_links(conn, uk_rows),
-        "cin_from_pages": _save_links(conn, cin_rows),
+        "counts": counts,
+        "sample": preview_rows[:sample_n],
     }
 
 
