@@ -1,0 +1,116 @@
+"""Unit tests for Tier 2/3 Gemma profile extraction and benchmark comparison."""
+
+from __future__ import annotations
+
+from app.kb.gemma_profile import (
+    SCHEMA_SQL,
+    build_comparison_report,
+    extract_reply_text,
+    parse_gemma_profile,
+    to_gemma_request,
+)
+
+
+def test_extract_reply_text_skips_thought_parts():
+    body = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"text": "Let me analyze the page...", "thought": True},
+                        {"text": '{"sector": "Technology"}'},
+                    ]
+                }
+            }
+        ]
+    }
+    assert extract_reply_text(body) == '{"sector": "Technology"}'
+
+
+def test_parse_gemma_profile_normalizes_sector_lists_and_empties():
+    raw = """```json
+    {
+      "sector": "healthcare and pharma",
+      "niche": "physical therapy clinic",
+      "offers": ["injury rehab", "chiropractic care"],
+      "serves": "N/A",
+      "description": "Outpatient clinic providing rehabilitation services.",
+      "locations": "Austin, US",
+      "people": "Dr. Jane Doe (Medical Director)"
+    }
+    ```"""
+    p = parse_gemma_profile(raw)
+    assert p.sector == "Healthcare and pharma"
+    assert p.niche == "physical therapy clinic"
+    assert p.offers == "injury rehab; chiropractic care"
+    assert p.serves is None
+    assert p.locations == "Austin, US"
+    assert p.people == "Dr. Jane Doe (Medical Director)"
+
+
+def test_gemma_request_leaves_out_system_instruction_and_keeps_room():
+    req = to_gemma_request("test prompt")
+    assert "systemInstruction" not in req
+    assert "responseMimeType" not in req["generationConfig"]
+    assert req["generationConfig"]["maxOutputTokens"] == 2048
+    assert req["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL"}
+
+
+def test_schema_isolated_from_teach_label():
+    assert "kb.gemma_profile" in SCHEMA_SQL
+    assert "DEFAULT 'gemma'" in SCHEMA_SQL
+    assert "teach_label" not in SCHEMA_SQL
+
+
+def test_build_comparison_report_scores_sector_locations_and_people():
+    rows = [
+        {
+            "domain": "acme.com",
+            "model": "gemma-4-31b-it",
+            "c_sector": "Technology",
+            "c_niche": "b2b payroll software",
+            "c_offers": "payroll automation; tax filing",
+            "c_serves": "mid-market employers",
+            "c_description": "Acme automates payroll and tax compliance.",
+            "c_locations": "Austin, US; London, GB",
+            "c_people": "Jane Doe (CEO); Bob Smith (CTO)",
+            "g_sector": "Technology",
+            "g_niche": "b2b payroll SaaS",
+            "g_offers": "payroll automation; compliance",
+            "g_serves": "employers",
+            "g_description": "Acme provides automated payroll software.",
+            "g_locations": "Austin, US",
+            "g_people": "Jane Doe (Chief Executive Officer)",
+            "prompt_tokens": 1400,
+            "reply_tokens": 350,
+            "g_error": None,
+            "seconds": 2.4,
+        },
+        {
+            "domain": "beta.co.uk",
+            "model": "gemma-4-26b-a4b-it",
+            "c_sector": "Manufacturing and industrial",
+            "c_niche": "precision metal fabricator",
+            "c_offers": "cnc machining",
+            "c_serves": "aerospace OEMs",
+            "c_description": "Beta machines metal components.",
+            "c_locations": None,
+            "c_people": None,
+            "g_sector": "Aerospace and defense",
+            "g_niche": "aerospace machining firm",
+            "g_offers": "cnc machining",
+            "g_serves": "aerospace firms",
+            "g_description": "Beta supplies CNC machined parts.",
+            "g_locations": "Bristol, GB",
+            "g_people": "Tom Jones (Managing Director)",
+            "prompt_tokens": 1300,
+            "reply_tokens": 310,
+            "g_error": None,
+            "seconds": 2.1,
+        },
+    ]
+    md = build_comparison_report(rows, use_embeddings=False)
+    assert "exact 1/2 (50.0%)" in md
+    assert "`gemma-4-31b-it`" in md
+    assert "`gemma-4-26b-a4b-it`" in md
+    assert "extra when Sonnet empty: 1" in md

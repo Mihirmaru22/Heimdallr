@@ -595,6 +595,20 @@ def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550,
         print(f"Loaded {u:,} UK Companies House officer rows into kb.company_person.")
 
 
+def kb_gemma_bench(limit: int, seed: int, out: str | None, no_embed: bool) -> None:
+    import psycopg
+
+    from app.kb import gemma_profile
+    from app.kb.pdl import kb_dsn
+
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        stats, report = gemma_profile.run_benchmark(
+            conn, limit=limit, seed=seed, out_path=out, use_embeddings=not no_embed,
+        )
+    print(f"Gemma benchmark stats: {stats}")
+    print(report[:2500])
+
+
 def kb_link_registers(refresh: bool) -> None:
     import time
     from pathlib import Path
@@ -1444,6 +1458,11 @@ def main() -> None:
     p.add_argument("--sec-officers", action="store_true", help="also load SEC Form 4 executives & directors")
     p.add_argument("--limit", type=int, default=550, help="max SEC/UK entities per officer scan (default 550)")
     p.add_argument("--uk-officers", action="store_true", help="also load UK CH officers if API key set")
+    p = sub.add_parser("kb-gemma-bench", help="benchmark Gemma 4 vs Sonnet on real profile pages")
+    p.add_argument("--limit", type=int, default=300, help="number of Sonnet rows to compare (default 300)")
+    p.add_argument("--seed", type=int, default=42, help="deterministic sampling seed (default 42)")
+    p.add_argument("--out", default=None, help="optional markdown report path")
+    p.add_argument("--no-embed", action="store_true", help="skip MiniLM semantic similarity scoring")
     p = sub.add_parser("kb-link-registers", help="two-signal link of UK CH, CIN, and GLEIF LEI to domains")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata LEI SPARQL")
     p = sub.add_parser("kb-link-sec", help="resolve domains/QIDs for all listed SEC issuers via Wikidata")
@@ -1528,6 +1547,8 @@ def main() -> None:
         return kb_load_mca(args.file, args.force)
     if args.cmd == "kb-load-people":
         return kb_load_people(args.refresh, args.sec_officers, args.limit, args.uk_officers)
+    if args.cmd == "kb-gemma-bench":
+        return kb_gemma_bench(args.limit, args.seed, args.out, args.no_embed)
     if args.cmd == "kb-link-registers":
         return kb_link_registers(args.refresh)
     if args.cmd == "kb-link-sec":

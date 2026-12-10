@@ -1,0 +1,665 @@
+"""Tier 2 + Tier 3 (2, 4c) Gemma 4 profile extraction and 300-company Sonnet benchmark.
+
+Strictly isolated from teacher labels: writes only to `kb.gemma_profile` with `source='gemma'`,
+never into `kb.teach_label`, so weaker/cheap model outputs never pollute teacher training sets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import time
+from collections import Counter, deque
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from app.config import get_settings
+from app.kb.teach import PAGE_CHARS, PROFILE_PAGE_CHARS, SECTORS, TAIL_CHARS, page_for_model
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS kb.gemma_profile (
+    domain text PRIMARY KEY,
+    model text NOT NULL,
+    source text NOT NULL DEFAULT 'gemma',
+    sector text,
+    niche text,
+    offers text,
+    serves text,
+    description text,
+    locations text,
+    people text,
+    prompt_tokens integer,
+    reply_tokens integer,
+    raw text,
+    error text,
+    seconds real,
+    labelled_at timestamptz NOT NULL DEFAULT now()
+);
+"""
+
+API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+SECTOR_LIST = sorted(SECTORS)
+SECTOR_CANON = {s.lower(): s for s in SECTOR_LIST}
+EMPTY_TOKENS = {"", "none", "null", "n/a", "na", "unknown", "not specified", "not mentioned"}
+
+BENCH_PROMPT = """You extract structured company profile fields strictly from the website pages below.
+Return ONLY a single valid JSON object (no commentary) with these exact keys:
+
+- "sector": MUST be one exact string from this list (or null only if completely impossible):
+  {sectors}
+- "niche": concise 3-6 word lowercase company type (e.g. "commercial roofing contractor", "b2b payroll software").
+- "offers": semicolon-separated lowercase products/services offered
+  (e.g. "roof repair; waterproofing; solar installation").
+- "serves": semicolon-separated lowercase buyer types served
+  (e.g. "commercial buildings; schools"), or null if unclear.
+- "description": concise 1-2 sentence third-person neutral summary (under 35 words).
+- "locations": semicolon-separated "City, COUNTRY" or branch offices mentioned
+  (e.g. "Austin, US; Dallas, US"), or null if none found.
+- "people": semicolon-separated "Full Name (Role)" of executives explicitly named
+  (e.g. "Jane Doe (CEO); John Smith (Director)"), or null if none named.
+
+Only state facts supported by the provided text.
+
+Company: {name} | Domain: {domain} | Country: {iso2} | PDL hint: {industry}
+{pages}"""
+
+
+@dataclass(frozen=True)
+class GemmaProfile:
+    sector: str | None
+    niche: str | None
+    offers: str | None
+    serves: str | None
+    description: str | None
+    locations: str | None
+    people: str | None
+    raw: str
+
+
+def _clean_text(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, list):
+        items = [str(x).strip() for x in val if str(x).strip()]
+        s = "; ".join(items)
+    else:
+        s = " ".join(str(val).split())
+    s = s.strip()
+    if s.lower() in EMPTY_TOKENS:
+        return None
+    return s or None
+
+
+def canonical_sector(raw_sector: Any) -> str | None:
+    s = _clean_text(raw_sector)
+    if not s:
+        return None
+    if s in SECTORS:
+        return s
+    return SECTOR_CANON.get(s.lower())
+
+
+def extract_reply_text(body: dict[str, Any]) -> str:
+    """Extract non-thought text parts from a Gemini/Gemma generateContent JSON response."""
+    cands = body.get("candidates") or []
+    parts = ((cands[0] if cands else {}).get("content") or {}).get("parts") or []
+    return "".join(p.get("text") or "" for p in parts if not p.get("thought"))
+
+
+def parse_gemma_profile(raw: str) -> GemmaProfile:
+    """Parse Gemma JSON profile response tolerating fences or surrounding prose."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+        text = re.sub(r"\s*```$", "", text).strip()
+    if not text.startswith("{"):
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            text = m.group(0)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("Gemma output JSON is not an object")
+    return GemmaProfile(
+        sector=canonical_sector(data.get("sector")),
+        niche=_clean_text(data.get("niche")),
+        offers=_clean_text(data.get("offers")),
+        serves=_clean_text(data.get("serves")),
+        description=_clean_text(data.get("description")),
+        locations=_clean_text(data.get("locations")),
+        people=_clean_text(data.get("people")),
+        raw=raw,
+    )
+
+
+def build_company_prompt(
+    *,
+    domain: str,
+    name: str | None,
+    iso2: str | None,
+    industry: str | None,
+    homepage: str,
+    tail: str,
+    extra_pages: dict[str, list[str]],
+) -> str:
+    blocks = [f"HOMEPAGE:\n{homepage}"]
+    if tail and tail not in homepage:
+        blocks.append(f"HOMEPAGE FOOTER:\n{tail}")
+    for kind in ("about", "offers", "team", "contact"):
+        items = extra_pages.get(kind) or []
+        if items:
+            cap = PROFILE_PAGE_CHARS.get(kind, 800)
+            joined = " | ".join(items)[:cap]
+            blocks.append(f"{kind.upper()} PAGE:\n{joined}")
+    pages_text = "\n\n".join(blocks)[:7200]
+    return BENCH_PROMPT.format(
+        sectors=", ".join(f'"{s}"' for s in SECTOR_LIST),
+        name=name or domain,
+        domain=domain,
+        iso2=iso2 or "?",
+        industry=industry or "unknown",
+        pages=pages_text,
+    )
+
+
+def to_gemma_request(prompt: str, max_output_tokens: int = 2048) -> dict[str, Any]:
+    return {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "maxOutputTokens": max_output_tokens,
+            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+        },
+    }
+
+
+class SlidingRateLimiter:
+    """Per-model 60-second sliding TPM + RPM gate to stay safely inside AI Studio free tier."""
+
+    def __init__(self, tpm: int = 14_500, rpm: int = 24) -> None:
+        self.tpm = tpm
+        self.rpm = rpm
+        self._events: deque[tuple[float, int]] = deque()
+        self._lock = asyncio.Lock()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - 61.0
+        while self._events and self._events[0][0] < cutoff:
+            self._events.popleft()
+
+    async def acquire(self, est_tokens: int) -> float:
+        while True:
+            wait_s = 0.0
+            async with self._lock:
+                now = time.monotonic()
+                self._prune(now)
+                used_tok = sum(t for _, t in self._events)
+                if len(self._events) >= self.rpm or (used_tok + est_tokens > self.tpm and self._events):
+                    oldest = self._events[0][0]
+                    wait_s = max(0.5, oldest + 61.2 - now)
+                else:
+                    self._events.append((now, est_tokens))
+                    return now
+            await asyncio.sleep(wait_s)
+
+    async def record_actual(self, reserved_ts: float, est_tokens: int, actual_tokens: int) -> None:
+        if actual_tokens <= 0:
+            return
+        async with self._lock:
+            for idx, (ts, tok) in enumerate(self._events):
+                if ts == reserved_ts and tok == est_tokens:
+                    self._events[idx] = (ts, actual_tokens)
+                    break
+
+
+def select_benchmark_domains(conn, limit: int = 300, seed: int = 42) -> list[str]:
+    """Deterministically sample `limit` real multi-page Claude rows (recent run2 first)."""
+    rows = conn.execute(
+        """SELECT t.domain
+           FROM kb.teach_label t
+           JOIN kb.homepage h ON h.domain = t.domain AND h.found
+           WHERE t.model = 'claude'
+             AND t.pages_read IS NOT NULL
+             AND t.real_page IS TRUE
+             AND t.error IS NULL
+           ORDER BY (t.labelled_at >= now() - interval '4 days') DESC,
+                    md5(t.domain || ':' || %s)
+           LIMIT %s""",
+        (str(seed), limit),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def _load_company_inputs(conn, domains: list[str]) -> list[dict[str, Any]]:
+    if not domains:
+        return []
+    home_rows = conn.execute(
+        """SELECT h.domain, h.title, h.description, h.text, p.name, p.industry, p.iso2
+           FROM kb.homepage h
+           LEFT JOIN LATERAL (
+               SELECT name, industry, iso2 FROM kb.pdl_company c
+               WHERE c.domain = h.domain ORDER BY c.sector IS NULL LIMIT 1
+           ) p ON true
+           WHERE h.domain = ANY(%s)""",
+        (domains,),
+    ).fetchall()
+    extra_pages: dict[str, dict[str, list[str]]] = {}
+    for dom, kind, url, title, text in conn.execute(
+        "SELECT domain, kind, url, title, text FROM kb.company_page WHERE domain = ANY(%s) ORDER BY domain, url",
+        (domains,),
+    ).fetchall():
+        cap = PROFILE_PAGE_CHARS.get(kind, 600)
+        extra_pages.setdefault(dom, {}).setdefault(kind, []).append(
+            " ".join(f"{url} {title or ''} {text or ''}".split())[:cap]
+        )
+    out = []
+    by_dom = {r[0]: r for r in home_rows}
+    for dom in domains:
+        row = by_dom.get(dom)
+        if not row:
+            continue
+        _, title, desc, text, name, industry, iso2 = row
+        flat = " ".join((text or "").split())
+        tail = flat[-TAIL_CHARS:] if len(flat) > PAGE_CHARS + TAIL_CHARS else flat[PAGE_CHARS:]
+        prompt = build_company_prompt(
+            domain=dom,
+            name=name,
+            iso2=iso2,
+            industry=industry,
+            homepage=page_for_model(title, desc, text),
+            tail=tail,
+            extra_pages=extra_pages.get(dom, {}),
+        )
+        out.append({"domain": dom, "prompt": prompt})
+    return out
+
+
+async def _call_gemma_once(
+    client: httpx.AsyncClient,
+    api_key: str,
+    model: str,
+    prompt: str,
+    limiter: SlidingRateLimiter,
+) -> dict[str, Any]:
+    est_tokens = len(prompt) // 4 + 350
+    payload = to_gemma_request(prompt, max_output_tokens=2048)
+    for attempt in range(8):
+        reserved_ts = await limiter.acquire(est_tokens)
+        t0 = time.monotonic()
+        try:
+            resp = await client.post(
+                f"{API_BASE}/models/{model}:generateContent",
+                json=payload,
+                headers={"x-goog-api-key": api_key},
+            )
+        except httpx.HTTPError as exc:
+            if attempt < 7:
+                await asyncio.sleep(min(20.0, 3.0 * (attempt + 1)))
+                continue
+            return {"model": model, "error": f"{type(exc).__name__}: {exc}", "seconds": round(time.monotonic() - t0, 2)}
+        elapsed = round(time.monotonic() - t0, 2)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if resp.status_code == 429:
+            msg = str((body.get("error") or {}).get("message", ""))
+            if "per day" in msg.lower():
+                return {"model": model, "error": f"daily limit hit: {msg[:120]}", "seconds": elapsed}
+            if attempt < 7:
+                await asyncio.sleep(15.0 + 3.0 * attempt)
+                continue
+            return {"model": model, "error": f"HTTP 429: {msg[:120]}", "seconds": elapsed}
+        if resp.status_code != 200:
+            msg = str((body.get("error") or {}).get("message", ""))[:120]
+            if resp.status_code >= 500 and attempt < 7:
+                await asyncio.sleep(min(25.0, 3.0 * (attempt + 1)))
+                continue
+            return {"model": model, "error": f"HTTP {resp.status_code}: {msg}", "seconds": elapsed}
+
+        usage = body.get("usageMetadata") or {}
+        p_tok = int(usage.get("promptTokenCount") or 0)
+        r_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
+        tot_tok = int(usage.get("totalTokenCount") or (p_tok + r_tok))
+        await limiter.record_actual(reserved_ts, est_tokens, tot_tok)
+        raw = extract_reply_text(body)
+        try:
+            prof = parse_gemma_profile(raw)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "model": model,
+                "prompt_tokens": p_tok,
+                "reply_tokens": r_tok,
+                "raw": raw,
+                "error": f"parse: {exc}",
+                "seconds": elapsed,
+            }
+        return {
+            "model": model,
+            "profile": prof,
+            "prompt_tokens": p_tok,
+            "reply_tokens": r_tok,
+            "seconds": elapsed,
+        }
+    return {"model": model, "error": "exhausted retries", "seconds": 0.0}
+
+
+async def _run_gemma_items(
+    items: list[dict[str, Any]],
+    models: list[str],
+    api_key: str,
+    save_fn,
+    workers_per_model: int = 3,
+) -> list[dict[str, Any]]:
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    for it in items:
+        queue.put_nowait(it)
+    results: list[dict[str, Any]] = []
+    limiters = {m: SlidingRateLimiter(tpm=14_500, rpm=24) for m in models}
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        async def worker(model: str) -> None:
+            limiter = limiters[model]
+            while not queue.empty():
+                try:
+                    it = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter)
+                res["domain"] = it["domain"]
+                save_fn(res)
+                results.append(res)
+                queue.task_done()
+
+        tasks = [worker(m) for m in models for _ in range(max(1, workers_per_model))]
+        await asyncio.gather(*tasks)
+    return results
+
+
+def _split_items(val: str | None) -> list[str]:
+    if not val:
+        return []
+    return [" ".join(part.lower().split()) for part in re.split(r"[;\n]+", val) if part.strip()]
+
+
+def _person_names(val: str | None) -> set[str]:
+    names: set[str] = set()
+    for seg in _split_items(val):
+        name = re.sub(r"\([^)]*\)", "", seg).strip(" ,-|–—")
+        if name:
+            names.add(name)
+    return names
+
+
+def _item_prf(gold_items: set[str], pred_items: set[str]) -> tuple[float | None, float | None, float | None]:
+    if not gold_items and not pred_items:
+        return None, None, None
+    if not gold_items:
+        return 0.0, None, 0.0
+    if not pred_items:
+        return None, 0.0, 0.0
+    tp = len(gold_items & pred_items)
+    p = tp / len(pred_items) if pred_items else 0.0
+    r = tp / len(gold_items) if gold_items else 0.0
+    f1 = (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+    return p, r, f1
+
+
+def _location_tokens(val: str | None) -> set[str]:
+    cities: set[str] = set()
+    for seg in _split_items(val):
+        city = seg.split(",")[0].strip()
+        if city:
+            cities.add(city)
+    return cities
+
+
+def _cosine_batch(pairs: list[tuple[str, str]], encoder) -> list[float]:
+    if not pairs or encoder is None:
+        return []
+    left = [a for a, _ in pairs]
+    right = [b for _, b in pairs]
+    emb_a = list(encoder.embed(left))
+    emb_b = list(encoder.embed(right))
+    sims: list[float] = []
+    for a, b in zip(emb_a, emb_b, strict=True):
+        na = math.sqrt(sum(float(x) * float(x) for x in a)) or 1.0
+        nb = math.sqrt(sum(float(y) * float(y) for y in b)) or 1.0
+        sims.append(sum(float(x) * float(y) for x, y in zip(a, b, strict=True)) / (na * nb))
+    return sims
+
+
+def build_comparison_report(rows: list[dict[str, Any]], use_embeddings: bool = True) -> str:
+    """Compare Gemma vs Sonnet rows across all 7 fields and return a markdown report."""
+    ok = [r for r in rows if not r["g_error"]]
+    errs = [r for r in rows if r["g_error"]]
+    encoder = None
+    if use_embeddings and ok:
+        try:
+            from fastembed import TextEmbedding
+
+            encoder = TextEmbedding("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+        except Exception:  # noqa: BLE001
+            encoder = None
+
+    def section(subset: list[dict[str, Any]], title: str) -> list[str]:
+        n = len(subset)
+        lines = [f"## {title} ({n} completed)"]
+        if not n:
+            return lines + ["No rows.", ""]
+
+        sec_both = [r for r in subset if r["c_sector"] and r["g_sector"]]
+        sec_exact = sum(1 for r in sec_both if r["c_sector"] == r["g_sector"])
+        sec_valid = sum(1 for r in subset if r["g_sector"] in SECTORS)
+        conf = Counter((r["c_sector"], r["g_sector"]) for r in sec_both if r["c_sector"] != r["g_sector"])
+
+        lines.append("")
+        lines.append("| Field | Sonnet Fill | Gemma Fill | Agreement / Quality |")
+        lines.append("| --- | ---: | ---: | --- |")
+        c_sec_n = sum(1 for r in subset if r["c_sector"])
+        g_sec_n = sum(1 for r in subset if r["g_sector"])
+        lines.append(
+            f"| `sector` | {c_sec_n}/{n} ({100*c_sec_n/n:.1f}%) | {g_sec_n}/{n} ({100*g_sec_n/n:.1f}%) | "
+            f"exact {sec_exact}/{len(sec_both)} ({100*sec_exact/max(1,len(sec_both)):.1f}%), "
+            f"valid-enum {sec_valid}/{n} |"
+        )
+
+        for field_name in ("niche", "offers", "serves", "description"):
+            c_cnt = sum(1 for r in subset if r[f"c_{field_name}"])
+            g_cnt = sum(1 for r in subset if r[f"g_{field_name}"])
+            pairs = [
+                (r[f"c_{field_name}"], r[f"g_{field_name}"])
+                for r in subset
+                if r[f"c_{field_name}"] and r[f"g_{field_name}"]
+            ]
+            sims = _cosine_batch(pairs, encoder)
+            if sims:
+                mean_sim = sum(sims) / len(sims)
+                med_sim = sorted(sims)[len(sims) // 2]
+                ge70 = sum(1 for s in sims if s >= 0.70)
+                qual = (
+                    f"embed cos mean {mean_sim:.3f}, median {med_sim:.3f}, "
+                    f">=0.70: {ge70}/{len(sims)} ({100*ge70/len(sims):.1f}%)"
+                )
+            else:
+                qual = f"shared non-empty {len(pairs)}"
+            if field_name == "description" and pairs:
+                c_w = sum(len(a.split()) for a, _ in pairs) / len(pairs)
+                g_w = sum(len(b.split()) for _, b in pairs) / len(pairs)
+                qual += f"; avg words {g_w:.1f} vs Sonnet {c_w:.1f}"
+            lines.append(
+                f"| `{field_name}` | {c_cnt}/{n} ({100*c_cnt/n:.1f}%) | {g_cnt}/{n} ({100*g_cnt/n:.1f}%) | {qual} |"
+            )
+
+        for field_name, tok_fn in (("locations", _location_tokens), ("people", _person_names)):
+            c_cnt = sum(1 for r in subset if r[f"c_{field_name}"])
+            g_cnt = sum(1 for r in subset if r[f"g_{field_name}"])
+            precs, recs, f1s = [], [], []
+            extra_on_null = 0
+            for r in subset:
+                g_tok = tok_fn(r[f"c_{field_name}"])
+                p_tok = tok_fn(r[f"g_{field_name}"])
+                if not g_tok and p_tok:
+                    extra_on_null += 1
+                if g_tok:
+                    p, rec, f1 = _item_prf(g_tok, p_tok)
+                    if p is not None:
+                        precs.append(p)
+                    if rec is not None:
+                        recs.append(rec)
+                    if f1 is not None:
+                        f1s.append(f1)
+            avg_p = sum(precs) / len(precs) if precs else math.nan
+            avg_r = sum(recs) / len(recs) if recs else math.nan
+            avg_f1 = sum(f1s) / len(f1s) if f1s else math.nan
+            lines.append(
+                f"| `{field_name}` | {c_cnt}/{n} ({100*c_cnt/n:.1f}%) | {g_cnt}/{n} ({100*g_cnt/n:.1f}%) | "
+                f"on Sonnet>0 ({len(recs)}): P={avg_p:.2f} R={avg_r:.2f} F1={avg_f1:.2f}; "
+                f"extra when Sonnet empty: {extra_on_null} |"
+            )
+
+        avg_sec = sum(r["seconds"] or 0.0 for r in subset) / n
+        avg_pt = sum(r["prompt_tokens"] or 0 for r in subset) / n
+        avg_rt = sum(r["reply_tokens"] or 0 for r in subset) / n
+        lines.append("")
+        lines.append(
+            f"Latency/tokens: avg {avg_sec:.2f}s/company, "
+            f"prompt {avg_pt:.0f} tok, reply+thought {avg_rt:.0f} tok."
+        )
+        if conf:
+            lines.append("")
+            lines.append("Top `sector` mismatches (`Sonnet` -> `Gemma`):")
+            for (cs, gs), cnt in conf.most_common(10):
+                lines.append(f"- `{cs}` -> `{gs}`: {cnt}")
+        lines.append("")
+        return lines
+
+    report = ["# Gemma 4 vs Sonnet 300-Company Profile Benchmark", ""]
+    report.append(f"Total target rows: {len(rows)} | Succeeded: {len(ok)} | Errors: {len(errs)}")
+    if errs:
+        ec = Counter(r["g_error"] for r in errs)
+        report.append("Error breakdown: " + ", ".join(f"{k} ({v})" for k, v in ec.most_common(5)))
+    report.append("")
+    report.extend(section(ok, "Overall (All Models Combined)"))
+    for m in sorted({r["model"] for r in ok if r["model"]}):
+        report.extend(section([r for r in ok if r["model"] == m], f"Model: `{m}`"))
+
+    report.append("## Sample Side-by-Side Comparisons")
+    mismatches = [r for r in ok if r["c_sector"] and r["g_sector"] and r["c_sector"] != r["g_sector"]][:6]
+    matches_with_people = [r for r in ok if r["c_sector"] == r["g_sector"] and (r["c_people"] or r["g_people"])][:6]
+    for r in mismatches + matches_with_people:
+        report.append(f"### {r['domain']} (`{r['model']}`)")
+        report.append(f"- `sector`: Sonnet=`{r['c_sector']}` | Gemma=`{r['g_sector']}`")
+        report.append(f"- `niche`: Sonnet=`{r['c_niche']}` | Gemma=`{r['g_niche']}`")
+        report.append(f"- `serves`: Sonnet=`{r['c_serves']}` | Gemma=`{r['g_serves']}`")
+        report.append(f"- `locations`: Sonnet=`{r['c_locations']}` | Gemma=`{r['g_locations']}`")
+        report.append(f"- `people`: Sonnet=`{r['c_people']}` | Gemma=`{r['g_people']}`")
+        report.append("")
+    return "\n".join(report)
+
+
+def run_benchmark(
+    conn,
+    *,
+    limit: int = 300,
+    seed: int = 42,
+    out_path: str | None = None,
+    use_embeddings: bool = True,
+) -> tuple[dict[str, Any], str]:
+    """Run the isolated 300-company Gemma vs Sonnet comparison and write report markdown."""
+    s = get_settings()
+    api_key = s.google_ai_api_key.get_secret_value().strip()
+    if not api_key:
+        raise RuntimeError("WEBDATA_GOOGLE_AI_API_KEY is not configured")
+    models = [m for m in s.google_models if m.startswith("gemma-")]
+    if not models:
+        models = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+
+    conn.execute(SCHEMA_SQL)
+    domains = select_benchmark_domains(conn, limit=limit, seed=seed)
+    done = {
+        r[0]
+        for r in conn.execute(
+            "SELECT domain FROM kb.gemma_profile WHERE domain = ANY(%s) AND error IS NULL",
+            (domains,),
+        ).fetchall()
+    }
+    pending_domains = [d for d in domains if d not in done]
+    items = _load_company_inputs(conn, pending_domains)
+
+    def save_result(res: dict[str, Any]) -> None:
+        prof: GemmaProfile | None = res.get("profile")
+        conn.execute(
+            """INSERT INTO kb.gemma_profile (
+                   domain, model, source, sector, niche, offers, serves, description,
+                   locations, people, prompt_tokens, reply_tokens, raw, error, seconds, labelled_at
+               ) VALUES (
+                   %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
+               )
+               ON CONFLICT (domain) DO UPDATE SET
+                   model = EXCLUDED.model, source = 'gemma',
+                   sector = EXCLUDED.sector, niche = EXCLUDED.niche, offers = EXCLUDED.offers,
+                   serves = EXCLUDED.serves, description = EXCLUDED.description,
+                   locations = EXCLUDED.locations, people = EXCLUDED.people,
+                   prompt_tokens = EXCLUDED.prompt_tokens, reply_tokens = EXCLUDED.reply_tokens,
+                   raw = EXCLUDED.raw, error = EXCLUDED.error, seconds = EXCLUDED.seconds,
+                   labelled_at = now()""",
+            (
+                res["domain"],
+                res["model"],
+                prof.sector if prof else None,
+                prof.niche if prof else None,
+                prof.offers if prof else None,
+                prof.serves if prof else None,
+                prof.description if prof else None,
+                prof.locations if prof else None,
+                prof.people if prof else None,
+                res.get("prompt_tokens"),
+                res.get("reply_tokens"),
+                prof.raw if prof else res.get("raw"),
+                res.get("error"),
+                res.get("seconds"),
+            ),
+        )
+
+    t0 = time.monotonic()
+    if items:
+        asyncio.run(_run_gemma_items(items, models, api_key, save_result))
+
+    paired = conn.execute(
+        """SELECT t.domain, g.model,
+                  t.sector, t.niche, t.offers, t.serves, t.description, t.locations, t.people,
+                  g.sector, g.niche, g.offers, g.serves, g.description, g.locations, g.people,
+                  g.prompt_tokens, g.reply_tokens, g.error, g.seconds
+           FROM kb.teach_label t
+           JOIN kb.gemma_profile g ON g.domain = t.domain
+           WHERE t.model = 'claude' AND t.domain = ANY(%s)
+           ORDER BY t.domain""",
+        (domains,),
+    ).fetchall()
+    rows = [
+        {
+            "domain": r[0], "model": r[1],
+            "c_sector": r[2], "c_niche": r[3], "c_offers": r[4], "c_serves": r[5],
+            "c_description": r[6], "c_locations": r[7], "c_people": r[8],
+            "g_sector": r[9], "g_niche": r[10], "g_offers": r[11], "g_serves": r[12],
+            "g_description": r[13], "g_locations": r[14], "g_people": r[15],
+            "prompt_tokens": r[16], "reply_tokens": r[17], "g_error": r[18], "seconds": r[19],
+        }
+        for r in paired
+    ]
+    report = build_comparison_report(rows, use_embeddings=use_embeddings)
+    if out_path:
+        from pathlib import Path
+
+        Path(out_path).write_text(report, encoding="utf-8")
+    stats = {
+        "target": len(domains),
+        "new_calls": len(items),
+        "completed": sum(1 for r in rows if not r["g_error"]),
+        "errors": sum(1 for r in rows if r["g_error"]),
+        "elapsed_s": round(time.monotonic() - t0, 1),
+    }
+    return stats, report
