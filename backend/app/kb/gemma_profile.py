@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 import random
 import re
 import time
@@ -228,7 +229,7 @@ def estimate_tokens(prompt: str) -> int:
 class SlidingRateLimiter:
     """Per-model 60-second sliding TPM + RPM gate with failed-call refund & stagger."""
 
-    def __init__(self, tpm: int = 15_500, rpm: int = 28) -> None:
+    def __init__(self, tpm: int = 14_000, rpm: int = 24) -> None:
         self.tpm = tpm
         self.rpm = rpm
         self._events: deque[tuple[float, int]] = deque()
@@ -412,9 +413,10 @@ async def _call_gemma_once(
             if telemetry is not None and resp.status_code == 503:
                 telemetry[model]["http_503"] += 1
             msg = str((body.get("error") or {}).get("message", ""))[:120]
-            if resp.status_code >= 500 and attempt < 7:
+            max_5xx_tries = 3 if resp.status_code == 503 else 7
+            if resp.status_code >= 500 and attempt < max_5xx_tries:
                 retries += 1
-                delay = min(60.0, 8.0 * (2 ** min(3, attempt))) + random.uniform(0.5, 2.0)  # noqa: S311
+                delay = min(60.0, 2.0 * (2 ** attempt)) + random.uniform(0.2, 1.0)  # noqa: S311
                 await asyncio.sleep(delay)
                 continue
             return {
@@ -473,7 +475,7 @@ async def _run_gemma_items(
     for it in items:
         queue.put_nowait(it)
     results: list[dict[str, Any]] = []
-    limiters = {m: SlidingRateLimiter(tpm=15_500, rpm=28) for m in models}
+    limiters = {m: SlidingRateLimiter(tpm=14_000, rpm=24) for m in models}
     exhausted: set[str] = set()
     telemetry = {
         m: {"ok": 0, "http_429": 0, "http_503": 0, "timeouts": 0, "retries": 0, "lat_sum": 0.0, "gate_wait_sum": 0.0}
@@ -487,7 +489,11 @@ async def _run_gemma_items(
         async def worker(model: str) -> None:
             limiter = limiters[model]
             while not queue.empty():
-                if model in exhausted or (deadline_wall and time.time() >= deadline_wall):
+                if (
+                    model in exhausted
+                    or (deadline_wall and time.time() >= deadline_wall)
+                    or os.path.exists("/home/mihir/.eval_running.flag")
+                ):
                     return
                 try:
                     it = queue.get_nowait()
