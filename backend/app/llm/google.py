@@ -36,6 +36,10 @@ PREFIX = "webdata:llm:google:"
 PACIFIC = ZoneInfo("America/Los_Angeles")  # AI Studio's daily allowances reset at midnight Pacific time
 COOLDOWN = 600
 RATE_LIMIT_REST = 65
+# Google's free tier answers 503 "model overloaded" often (42% of Gemma profile calls one weekend, 2026-12-14);
+# it passes in seconds, so resting the model ten minutes for it left Gemma idle most of each eval night.
+BUSY_REST = 20
+BUSY_STATUSES = (500, 502, 503, 504)
 
 
 @dataclass(frozen=True)
@@ -209,7 +213,7 @@ class GoogleAI:
             if resp.status_code != 200:
                 measured(f"HTTP {resp.status_code}")
                 self.state.rest(model, _seconds_to_pacific_midnight() if resp.status_code in (403, 404)
-                                else COOLDOWN)
+                                else BUSY_REST if resp.status_code in BUSY_STATUSES else COOLDOWN)
                 continue
             text = reply_text(body)
             if not text.strip():

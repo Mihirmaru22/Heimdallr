@@ -111,3 +111,11 @@ def test_google_keys_are_redacted_from_logs():
     from app.logging_setup import redact
 
     assert "AIza" not in redact("calling with " + "AIza" + "B" * 35)
+
+
+async def test_an_overloaded_google_model_rests_seconds_not_minutes(google_key, monkeypatch):
+    rests = []
+    monkeypatch.setattr(g.GoogleState, "rest", lambda self, model, seconds: rests.append(seconds))
+    router, seen = two_way(lambda r: httpx.Response(503, json={"error": {"message": "The model is overloaded."}}))
+    reply = await router.chat([{"role": "user", "content": "hi"}])
+    assert reply.model == FREE["id"] and rests == [g.BUSY_REST]
