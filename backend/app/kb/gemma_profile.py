@@ -257,12 +257,22 @@ class SlidingRateLimiter:
             await asyncio.sleep(wait_s)
 
     async def release(self, reserved_ts: float, est_tokens: int) -> None:
-        """Refund unused reservation immediately on 429/503/timeout so failed attempts never block the gate."""
+        """Refund reservation only when the request never reached Google (e.g. ConnectError/DNS) or was rejected 429."""
         async with self._lock:
             for idx, (ts, tok) in enumerate(self._events):
                 if ts == reserved_ts and tok == est_tokens:
                     del self._events[idx]
                     break
+
+    async def wait_window_clear(self, min_wait: float = 5.0) -> float:
+        """Return seconds until the active 60s window clears after a 429."""
+        async with self._lock:
+            now = time.monotonic()
+            self._prune(now)
+            if self._events:
+                oldest = self._events[0][0]
+                return max(min_wait, oldest + 60.2 - now) + random.uniform(0.2, 1.0)  # noqa: S311
+            return min_wait + random.uniform(0.2, 1.0)  # noqa: S311
 
     async def record_actual(self, reserved_ts: float, est_tokens: int, actual_tokens: int) -> None:
         if actual_tokens <= 0:
@@ -360,7 +370,9 @@ async def _call_gemma_once(
                 headers={"x-goog-api-key": api_key},
             )
         except httpx.HTTPError as exc:
-            await limiter.release(reserved_ts, est_tokens)
+            # Google may still charge input tokens on ReadTimeout/post-connect errors; refund only if never connected.
+            if isinstance(exc, httpx.ConnectError):
+                await limiter.release(reserved_ts, est_tokens)
             if telemetry is not None:
                 telemetry[model]["timeouts"] += 1
             if attempt < 7:
@@ -394,12 +406,13 @@ async def _call_gemma_once(
                 }
             if attempt < 7:
                 retries += 1
+                delay = await limiter.wait_window_clear(min_wait=5.0)
                 ra = resp.headers.get("retry-after", "")
                 try:
-                    delay = max(1.0, min(600.0, float(ra)))
+                    delay = max(delay, min(600.0, float(ra)))
                 except ValueError:
-                    delay = loop_resilience.safe_backoff_seconds(attempt, base=8.0, cap=600.0)
-                await asyncio.sleep(delay + random.uniform(0.1, 1.0))  # noqa: S311
+                    pass
+                await asyncio.sleep(delay)
                 continue
             return {
                 "model": model,
@@ -409,7 +422,7 @@ async def _call_gemma_once(
                 "retries": retries,
             }
         if resp.status_code != 200:
-            await limiter.release(reserved_ts, est_tokens)
+            # Do not refund on 503/5xx: Google charges input tokens for 503s.
             if telemetry is not None and resp.status_code == 503:
                 telemetry[model]["http_503"] += 1
             msg = str((body.get("error") or {}).get("message", ""))[:120]
