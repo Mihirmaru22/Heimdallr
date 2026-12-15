@@ -429,7 +429,10 @@ async def _call_gemma_once(
             max_5xx_tries = 3 if resp.status_code == 503 else 7
             if resp.status_code >= 500 and attempt < max_5xx_tries:
                 retries += 1
-                delay = min(60.0, 2.0 * (2 ** attempt)) + random.uniform(0.2, 1.0)  # noqa: S311
+                if resp.status_code == 503:
+                    delay = random.uniform(20.0, 30.0)  # noqa: S311
+                else:
+                    delay = min(60.0, 2.0 * (2 ** attempt)) + random.uniform(0.2, 1.0)  # noqa: S311
                 await asyncio.sleep(delay)
                 continue
             return {
