@@ -29,7 +29,7 @@ UK_REG_RE = re.compile(
     r"((?:SC|NI|OC)\d{6}|\d{8})\b",
     re.I,
 )
-CIN_RE = re.compile(r"\b([LU]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6})\b")
+CIN_RE = re.compile(r"\b([LU][\s-]*\d{5}[\s-]*[A-Z]{2}[\s-]*\d{4}[\s-]*[A-Z]{3}[\s-]*\d{6})\b", re.I)
 CIN_NEAR_RE = re.compile(r"\b(?:cin|corporate\s+identit(?:y|ification)\s+number)\b", re.I)
 VALID_IN_STATE_CODES = frozenset({
     "AN", "AP", "AR", "AS", "BR", "CG", "CH", "CT", "DD", "DL", "DN", "GA", "GJ",
@@ -102,7 +102,7 @@ def extract_register_ids(text: str) -> tuple[list[tuple[str, str]], list[tuple[s
         win = s[max(0, m.start() - 80) : min(len(s), m.end() + 80)]
         if not CIN_NEAR_RE.search(win):
             continue
-        cin = m.group(1).upper()
+        cin = re.sub(r"[\s-]+", "", m.group(1)).upper()
         if cin not in seen_cin:
             seen_cin.add(cin)
             cin_out.append((cin, " ".join(win.split())[:140]))
@@ -520,7 +520,7 @@ def extract_cins_from_page(text: str, *, require_cin_keyword: bool = True) -> li
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for m in CIN_RE.finditer(s):
-        cin = m.group(1).upper()
+        cin = re.sub(r"[\s-]+", "", m.group(1)).upper()
         if cin in seen:
             continue
         ok, _reason = validate_india_cin(cin)
@@ -556,7 +556,7 @@ def link_india_cin_from_pages(conn, sample_n: int = 20) -> dict:
             if not chunk:
                 continue
             for m in CIN_RE.finditer(chunk):
-                cin = m.group(1).upper()
+                cin = re.sub(r"[\s-]+", "", m.group(1)).upper()
                 ok, reason = validate_india_cin(cin)
                 if not ok:
                     rejected[reason] += 1
