@@ -1,7 +1,8 @@
-"""Tier 2 + Tier 3 (2, 4c) Gemma 4 profile extraction and 300-company Sonnet benchmark.
+"""Tier 2 + Tier 3 (2, 4c) Gemma 4 + Groq profile extraction and 300-company Sonnet benchmark.
 
-Strictly isolated from teacher labels: writes only to `kb.gemma_profile` with `source='gemma'`,
-never into `kb.teach_label`, so weaker/cheap model outputs never pollute teacher training sets.
+Strictly isolated from teacher labels: writes only to `kb.gemma_profile` with `source='gemma'`
+or `source='groq:<model>'`, never into `kb.teach_label`, so weaker/cheap model outputs never
+pollute teacher training sets.
 """
 
 from __future__ import annotations
@@ -12,10 +13,12 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import traceback
 from collections import Counter, deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,6 +55,17 @@ ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS retry_count integer NOT NU
 """
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+EVAL_FLAG_PATH = "/home/mihir/.eval_running.flag"
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_DAILY_REQUEST_CAP = 95
+GROQ_TPM_LIMIT = 7_200
+GROQ_RPM_LIMIT = 20
+GROQ_TEAM_MODEL = "openai/gpt-oss-120b"
+GROQ_MODEL_PARAMS: dict[str, dict[str, Any]] = {
+    "openai/gpt-oss-120b": {"reasoning_effort": "low", "response_format": {"type": "json_object"}},
+    "qwen/qwen3.8-27b": {"reasoning_effort": "none", "response_format": {"type": "json_object"}},
+    "openai/gpt-oss-20b": {"reasoning_effort": "low", "response_format": {"type": "json_object"}},
+}
 SECTOR_LIST = sorted(SECTORS)
 SECTOR_CANON = {s.lower(): s for s in SECTOR_LIST}
 EMPTY_TOKENS = {"", "none", "null", "n/a", "na", "unknown", "not specified", "not mentioned"}
@@ -285,6 +299,112 @@ class SlidingRateLimiter:
                     break
 
 
+def _source_for_model(model: str) -> str:
+    """Return `gemma` for Google Gemma models or `groq:<model>` for Groq models."""
+    return "gemma" if model.startswith("gemma") else f"groq:{model}"
+
+
+def estimate_groq_tokens(prompt: str) -> int:
+    """Conservative Groq token estimate (prompt + JSON + low reasoning) for 8K TPM gate."""
+    return max(400, int(len(prompt) * 0.25) + 220)
+
+
+def to_groq_request(model: str, prompt: str, max_tokens: int = 1024) -> dict[str, Any]:
+    """Build OpenAI-compatible Groq chat completion payload with per-model reasoning settings."""
+    extra = GROQ_MODEL_PARAMS.get(model, {"response_format": {"type": "json_object"}})
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        **extra,
+    }
+
+
+def extract_groq_reply(body: dict[str, Any]) -> tuple[str, int, int]:
+    """Extract `(content, prompt_tokens, completion_tokens)` from a Groq chat response."""
+    choices = body.get("choices") or []
+    msg = (choices[0].get("message") or {}) if choices else {}
+    raw = str(msg.get("content") or "")
+    usage = body.get("usage") or {}
+    return raw, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+
+
+class DailyRequestBudget:
+    """Atomic rolling-24h request cap per model persisted to disk across chunk restarts."""
+
+    def __init__(
+        self,
+        cap: int = GROQ_DAILY_REQUEST_CAP,
+        path: Path | None = None,
+        window_seconds: float = 86_400.0,
+    ) -> None:
+        self.cap = cap
+        self.window_seconds = window_seconds
+        if path is None:
+            path = Path(get_settings().data_dir) / "groq_daily_usage.json"
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _load_locked(self, now: float) -> dict[str, list[float]]:
+        cutoff = now - self.window_seconds
+        if not self.path.exists():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        cleaned: dict[str, list[float]] = {}
+        for mod, stamps in raw.items():
+            if isinstance(stamps, list):
+                valid = [float(t) for t in stamps if isinstance(t, (int, float)) and float(t) > cutoff]
+                if valid:
+                    cleaned[str(mod)] = valid
+        return cleaned
+
+    def _save_locked(self, data: dict[str, list[float]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True))
+        os.replace(tmp, self.path)
+
+    def remaining(self, model: str, now: float | None = None) -> int:
+        ts_now = time.time() if now is None else now
+        with self._lock:
+            data = self._load_locked(ts_now)
+            return max(0, self.cap - len(data.get(model, [])))
+
+    def try_reserve(self, model: str, now: float | None = None) -> bool:
+        ts_now = time.time() if now is None else now
+        with self._lock:
+            data = self._load_locked(ts_now)
+            stamps = data.setdefault(model, [])
+            if len(stamps) >= self.cap:
+                return False
+            stamps.append(ts_now)
+            self._save_locked(data)
+            return True
+
+    def sync_upstream_remaining(
+        self, model: str, upstream_remaining: int | None, upstream_limit: int | None, now: float | None = None
+    ) -> None:
+        """Keep at least `upstream_limit - cap` buffer left even if external calls spent quota."""
+        if upstream_remaining is None or upstream_limit is None or upstream_limit <= 0:
+            return
+        buffer_req = max(0, upstream_limit - self.cap)
+        allowed_left = max(0, upstream_remaining - buffer_req)
+        target_used = max(0, self.cap - allowed_left)
+        ts_now = time.time() if now is None else now
+        with self._lock:
+            data = self._load_locked(ts_now)
+            stamps = data.setdefault(model, [])
+            if target_used > len(stamps):
+                stamps.extend([ts_now] * (target_used - len(stamps)))
+                self._save_locked(data)
+
+
 def select_benchmark_domains(conn, limit: int = 300, seed: int = 42) -> list[str]:
     """Deterministically sample `limit` real multi-page Claude rows (recent run2 first)."""
     rows = conn.execute(
@@ -347,6 +467,53 @@ def _load_company_inputs(conn, domains: list[str]) -> list[dict[str, Any]]:
     return out
 
 
+def _build_profile_result(
+    *,
+    model: str,
+    source: str,
+    raw: str,
+    p_tok: int,
+    r_tok: int,
+    elapsed: float,
+    gate_wait_total: float,
+    retries: int,
+    telemetry: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if telemetry is not None:
+        telemetry[model]["ok"] += 1
+        telemetry[model]["lat_sum"] += elapsed
+        telemetry[model]["gate_wait_sum"] += gate_wait_total
+        telemetry[model]["retries"] += retries
+    try:
+        prof = parse_gemma_profile(raw)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "model": model,
+            "source": source,
+            "prompt_tokens": p_tok,
+            "reply_tokens": r_tok,
+            "raw": raw,
+            "error": f"parse: {exc}",
+            "seconds": elapsed,
+            "gate_wait_s": round(gate_wait_total, 2),
+            "retries": retries,
+        }
+    return {
+        "model": model,
+        "source": source,
+        "profile": prof,
+        "prompt_tokens": p_tok,
+        "reply_tokens": r_tok,
+        "seconds": elapsed,
+        "gate_wait_s": round(gate_wait_total, 2),
+        "retries": retries,
+    }
+
+
+def _fast_5xx_delay(attempt: int) -> float:
+    return min(60.0, 2.0 * (2 ** attempt)) + random.uniform(0.2, 1.0)  # noqa: S311
+
+
 async def _call_gemma_once(
     client: httpx.AsyncClient,
     api_key: str,
@@ -381,6 +548,7 @@ async def _call_gemma_once(
                 continue
             return {
                 "model": model,
+                "source": "gemma",
                 "error": f"{type(exc).__name__}: {exc}",
                 "seconds": round(time.monotonic() - t0, 2),
                 "gate_wait_s": round(gate_wait_total, 2),
@@ -399,6 +567,7 @@ async def _call_gemma_once(
             if "per day" in msg.lower():
                 return {
                     "model": model,
+                    "source": "gemma",
                     "error": f"daily limit hit: {msg[:120]}",
                     "seconds": elapsed,
                     "gate_wait_s": round(gate_wait_total, 2),
@@ -416,27 +585,25 @@ async def _call_gemma_once(
                 continue
             return {
                 "model": model,
+                "source": "gemma",
                 "error": f"HTTP 429: {msg[:120]}",
                 "seconds": elapsed,
                 "gate_wait_s": round(gate_wait_total, 2),
                 "retries": retries,
             }
         if resp.status_code != 200:
-            # Do not refund on 503/5xx: Google charges input tokens for 503s.
+            # Do not refund on 503/5xx: Google charges input tokens for 503s. Fast retry with 3-try cap on 503.
             if telemetry is not None and resp.status_code == 503:
                 telemetry[model]["http_503"] += 1
             msg = str((body.get("error") or {}).get("message", ""))[:120]
             max_5xx_tries = 3 if resp.status_code == 503 else 7
             if resp.status_code >= 500 and attempt < max_5xx_tries:
                 retries += 1
-                if resp.status_code == 503:
-                    delay = random.uniform(20.0, 30.0)  # noqa: S311
-                else:
-                    delay = min(60.0, 2.0 * (2 ** attempt)) + random.uniform(0.2, 1.0)  # noqa: S311
-                await asyncio.sleep(delay)
+                await asyncio.sleep(_fast_5xx_delay(attempt))
                 continue
             return {
                 "model": model,
+                "source": "gemma",
                 "error": f"HTTP {resp.status_code}: {msg}",
                 "seconds": elapsed,
                 "gate_wait_s": round(gate_wait_total, 2),
@@ -448,35 +615,158 @@ async def _call_gemma_once(
         r_tok = int(usage.get("candidatesTokenCount") or 0) + int(usage.get("thoughtsTokenCount") or 0)
         tot_tok = int(usage.get("totalTokenCount") or (p_tok + r_tok))
         await limiter.record_actual(reserved_ts, est_tokens, tot_tok)
-        if telemetry is not None:
-            telemetry[model]["ok"] += 1
-            telemetry[model]["lat_sum"] += elapsed
-            telemetry[model]["gate_wait_sum"] += gate_wait_total
-            telemetry[model]["retries"] += retries
-        raw = extract_reply_text(body)
-        try:
-            prof = parse_gemma_profile(raw)
-        except Exception as exc:  # noqa: BLE001
+        return _build_profile_result(
+            model=model,
+            source="gemma",
+            raw=extract_reply_text(body),
+            p_tok=p_tok,
+            r_tok=r_tok,
+            elapsed=elapsed,
+            gate_wait_total=gate_wait_total,
+            retries=retries,
+            telemetry=telemetry,
+        )
+    return {"model": model, "source": "gemma", "error": "exhausted retries", "seconds": 0.0}
+
+
+def _parse_int_header(headers: httpx.Headers, name: str) -> int | None:
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+async def _call_groq_once(
+    client: httpx.AsyncClient,
+    api_key: str,
+    model: str,
+    prompt: str,
+    limiter: SlidingRateLimiter,
+    budget: DailyRequestBudget,
+    telemetry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    source = _source_for_model(model)
+    est_tokens = estimate_groq_tokens(prompt)
+    payload = to_groq_request(model, prompt)
+    gate_wait_total = 0.0
+    retries = 0
+    for attempt in range(4):
+        if not budget.try_reserve(model):
             return {
                 "model": model,
-                "prompt_tokens": p_tok,
-                "reply_tokens": r_tok,
-                "raw": raw,
-                "error": f"parse: {exc}",
+                "source": source,
+                "error": f"daily limit hit: reached {budget.cap}/day budget",
+                "attempted": attempt > 0,
+                "seconds": 0.0,
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
+            }
+        reserved_ts, gw = await limiter.acquire(est_tokens)
+        gate_wait_total += gw
+        t0 = time.monotonic()
+        try:
+            resp = await client.post(
+                GROQ_API_URL,
+                json=payload,
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+        except httpx.HTTPError as exc:
+            if isinstance(exc, httpx.ConnectError):
+                await limiter.release(reserved_ts, est_tokens)
+            if telemetry is not None:
+                telemetry[model]["timeouts"] += 1
+            if attempt < 3:
+                retries += 1
+                await asyncio.sleep(_fast_5xx_delay(attempt))
+                continue
+            return {
+                "model": model,
+                "source": source,
+                "attempted": True,
+                "error": f"{type(exc).__name__}: {exc}",
+                "seconds": round(time.monotonic() - t0, 2),
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
+            }
+        elapsed = round(time.monotonic() - t0, 2)
+        rem_req = _parse_int_header(resp.headers, "x-ratelimit-remaining-requests")
+        lim_req = _parse_int_header(resp.headers, "x-ratelimit-limit-requests")
+        budget.sync_upstream_remaining(model, rem_req, lim_req)
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if resp.status_code == 429:
+            await limiter.release(reserved_ts, est_tokens)
+            if telemetry is not None:
+                telemetry[model]["http_429"] += 1
+            msg = str((body.get("error") or {}).get("message", ""))
+            if "per day" in msg.lower() or "requests per day" in msg.lower() or rem_req == 0:
+                budget.sync_upstream_remaining(model, 0, lim_req or 100)
+                return {
+                    "model": model,
+                    "source": source,
+                    "attempted": True,
+                    "error": f"daily limit hit: {msg[:120]}",
+                    "seconds": elapsed,
+                    "gate_wait_s": round(gate_wait_total, 2),
+                    "retries": retries,
+                }
+            if attempt < 3:
+                retries += 1
+                delay = await limiter.wait_window_clear(min_wait=5.0)
+                ra = resp.headers.get("retry-after", "")
+                try:
+                    delay = max(delay, min(120.0, float(ra)))
+                except ValueError:
+                    pass
+                await asyncio.sleep(delay)
+                continue
+            return {
+                "model": model,
+                "source": source,
+                "attempted": True,
+                "error": f"HTTP 429: {msg[:120]}",
                 "seconds": elapsed,
                 "gate_wait_s": round(gate_wait_total, 2),
                 "retries": retries,
             }
-        return {
-            "model": model,
-            "profile": prof,
-            "prompt_tokens": p_tok,
-            "reply_tokens": r_tok,
-            "seconds": elapsed,
-            "gate_wait_s": round(gate_wait_total, 2),
-            "retries": retries,
-        }
-    return {"model": model, "error": "exhausted retries", "seconds": 0.0}
+        if resp.status_code != 200:
+            if telemetry is not None and resp.status_code == 503:
+                telemetry[model]["http_503"] += 1
+            msg = str((body.get("error") or {}).get("message", ""))[:120]
+            if resp.status_code >= 500 and attempt < 3:
+                retries += 1
+                await asyncio.sleep(_fast_5xx_delay(attempt))
+                continue
+            return {
+                "model": model,
+                "source": source,
+                "attempted": True,
+                "error": f"HTTP {resp.status_code}: {msg}",
+                "seconds": elapsed,
+                "gate_wait_s": round(gate_wait_total, 2),
+                "retries": retries,
+            }
+        raw, p_tok, r_tok = extract_groq_reply(body)
+        await limiter.record_actual(reserved_ts, est_tokens, p_tok + r_tok)
+        out = _build_profile_result(
+            model=model,
+            source=source,
+            raw=raw,
+            p_tok=p_tok,
+            r_tok=r_tok,
+            elapsed=elapsed,
+            gate_wait_total=gate_wait_total,
+            retries=retries,
+            telemetry=telemetry,
+        )
+        out["attempted"] = True
+        return out
+    return {"model": model, "source": source, "attempted": True, "error": "exhausted retries", "seconds": 0.0}
 
 
 async def _run_gemma_items(
@@ -486,43 +776,98 @@ async def _run_gemma_items(
     save_fn,
     workers_by_model: dict[str, int] | None = None,
     deadline_wall: float | None = None,
+    *,
+    groq_models: list[str] | None = None,
+    groq_api_key: str = "",
+    team_items: list[dict[str, Any]] | None = None,
+    groq_budget: DailyRequestBudget | None = None,
 ) -> list[dict[str, Any]]:
-    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    normal_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     for it in items:
-        queue.put_nowait(it)
+        normal_queue.put_nowait(it)
+    team_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    for it in team_items or []:
+        team_queue.put_nowait(it)
+
     results: list[dict[str, Any]] = []
+    budget = groq_budget or DailyRequestBudget(cap=GROQ_DAILY_REQUEST_CAP)
+    active_groq = [m for m in (groq_models or []) if m and budget.remaining(m) > 0] if groq_api_key else []
+    all_models = [*models, *active_groq]
     limiters = {m: SlidingRateLimiter(tpm=14_000, rpm=24) for m in models}
+    for m in active_groq:
+        limiters[m] = SlidingRateLimiter(tpm=GROQ_TPM_LIMIT, rpm=GROQ_RPM_LIMIT)
+
     exhausted: set[str] = set()
     telemetry = {
         m: {"ok": 0, "http_429": 0, "http_503": 0, "timeouts": 0, "retries": 0, "lat_sum": 0.0, "gate_wait_sum": 0.0}
-        for m in models
+        for m in all_models
     }
-    wmap = workers_by_model or {
-        m: (4 if "26b" in m else 3) for m in models
-    }
+    wmap = dict(workers_by_model or {})
+    for m in models:
+        wmap.setdefault(m, 4 if "26b" in m else 3)
+    for m in active_groq:
+        wmap.setdefault(m, 2)
+    total_target = len(items) + len(team_items or [])
+
+    def _should_stop(model: str, is_groq: bool) -> bool:
+        if (
+            model in exhausted
+            or (deadline_wall and time.time() >= deadline_wall)
+            or os.path.exists(EVAL_FLAG_PATH)
+        ):
+            return True
+        return bool(is_groq and budget.remaining(model) <= 0)
+
+    def _pop_next(model: str, is_groq: bool) -> tuple[dict[str, Any] | None, asyncio.Queue[dict[str, Any]]]:
+        if is_groq and model == GROQ_TEAM_MODEL and not team_queue.empty():
+            try:
+                return team_queue.get_nowait(), team_queue
+            except asyncio.QueueEmpty:
+                pass
+        if not normal_queue.empty():
+            try:
+                return normal_queue.get_nowait(), normal_queue
+            except asyncio.QueueEmpty:
+                pass
+        # Drain leftover team items with Gemma only once team model has finished/hit its daily cap.
+        team_model_active = (
+            GROQ_TEAM_MODEL in active_groq
+            and GROQ_TEAM_MODEL not in exhausted
+            and budget.remaining(GROQ_TEAM_MODEL) > 0
+        )
+        if not is_groq and not team_model_active and not team_queue.empty():
+            try:
+                return team_queue.get_nowait(), team_queue
+            except asyncio.QueueEmpty:
+                pass
+        return None, normal_queue
+
     t_batch0 = time.monotonic()
     async with httpx.AsyncClient(timeout=90.0) as client:
-        async def worker(model: str) -> None:
+        async def worker(model: str, is_groq: bool) -> None:
             limiter = limiters[model]
-            while not queue.empty():
-                if (
-                    model in exhausted
-                    or (deadline_wall and time.time() >= deadline_wall)
-                    or os.path.exists("/home/mihir/.eval_running.flag")
-                ):
+            while True:
+                if _should_stop(model, is_groq):
                     return
-                try:
-                    it = queue.get_nowait()
-                except asyncio.QueueEmpty:
+                it, src_queue = _pop_next(model, is_groq)
+                if it is None:
                     return
                 dom = it.get("domain", "?")
                 try:
-                    res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter, telemetry)
+                    if is_groq:
+                        res = await _call_groq_once(
+                            client, groq_api_key, model, it["prompt"], limiter, budget, telemetry
+                        )
+                    else:
+                        res = await _call_gemma_once(client, api_key, model, it["prompt"], limiter, telemetry)
                     res["domain"] = dom
                     if (res.get("error") or "").startswith("daily limit hit"):
                         exhausted.add(model)
-                        if any(m not in exhausted for m in models):
-                            queue.put_nowait(it)
+                        if is_groq and not res.get("attempted"):
+                            src_queue.put_nowait(it)
+                            return
+                        if any(m not in exhausted for m in all_models):
+                            src_queue.put_nowait(it)
                             return
                         save_fn(res)
                         results.append(res)
@@ -530,21 +875,29 @@ async def _run_gemma_items(
                     save_fn(res)
                     results.append(res)
                     if len(results) % 50 == 0:
-                        print(f"  [gemma_218k] progress {len(results):,}/{len(items):,}", flush=True)
+                        print(f"  [gemma_218k] progress {len(results):,}/{total_target:,}", flush=True)
                 except Exception as exc:  # noqa: BLE001 - isolate single domain failure
                     tb = traceback.format_exc()
                     print(f"  [gemma_218k] FAIL domain={dom}: {type(exc).__name__}: {exc}", flush=True)
-                    err_res = {"domain": dom, "model": model, "error": f"{type(exc).__name__}: {exc}", "traceback": tb}
+                    err_res = {
+                        "domain": dom,
+                        "model": model,
+                        "source": _source_for_model(model),
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "traceback": tb,
+                    }
                     try:
                         save_fn(err_res)
                     except Exception:  # noqa: BLE001, S110
                         pass
                     results.append(err_res)
                 finally:
-                    queue.task_done()
+                    src_queue.task_done()
 
-        tasks = [worker(m) for m in models for _ in range(max(1, wmap.get(m, 3)))]
+        tasks = [worker(m, False) for m in models for _ in range(max(1, wmap.get(m, 3)))]
+        tasks.extend(worker(m, True) for m in active_groq for _ in range(max(1, wmap.get(m, 2))))
         await asyncio.gather(*tasks)
+
     mins = max(0.01, (time.monotonic() - t_batch0) / 60.0)
     for m, st in telemetry.items():
         if st["ok"] or st["http_429"] or st["http_503"] or st["timeouts"]:
@@ -552,8 +905,8 @@ async def _run_gemma_items(
             print(
                 f"  [telemetry] {m}: {st['ok']} ok ({st['ok']/mins:.2f}/min) | "
                 f"avg_lat={st['lat_sum']/n_ok:.2f}s gate_wait={st['gate_wait_sum']:.1f}s "
-                f"(avg={st['gate_wait_sum']/n_ok:.2f}s) | 429={st['http_429']} 503={st['http_503']} "
-                f"to={st['timeouts']} retries={st['retries']}",
+                f"(avg={st['gate_wait_sum']/n_ok:.2f}s) | 429={st['http_429']} "
+                f"503={st['http_503']} to={st['timeouts']} retries={st['retries']}",
                 flush=True,
             )
     return results
@@ -744,6 +1097,7 @@ def build_comparison_report(rows: list[dict[str, Any]], use_embeddings: bool = T
 def _save_result(conn, res: dict[str, Any]) -> None:
     prof: GemmaProfile | None = res.get("profile")
     dom = res["domain"]
+    source = str(res.get("source") or _source_for_model(str(res.get("model") or "")))
     err = res.get("error")
     if err:
         loop_resilience.record_failure(conn, "gemma_218k", dom, err, tb=res.get("traceback"), max_attempts=3)
@@ -755,10 +1109,10 @@ def _save_result(conn, res: dict[str, Any]) -> None:
                locations, people, hiring_status, open_roles, job_ads,
                prompt_tokens, reply_tokens, raw, error, seconds, retry_count, labelled_at
            ) VALUES (
-               %s, %s, 'gemma', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
+               %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now()
            )
            ON CONFLICT (domain) DO UPDATE SET
-               model = EXCLUDED.model, source = 'gemma',
+               model = EXCLUDED.model, source = EXCLUDED.source,
                sector = EXCLUDED.sector, niche = EXCLUDED.niche, offers = EXCLUDED.offers,
                serves = EXCLUDED.serves, description = EXCLUDED.description,
                locations = EXCLUDED.locations, people = EXCLUDED.people,
@@ -772,6 +1126,7 @@ def _save_result(conn, res: dict[str, Any]) -> None:
         (
             res["domain"],
             res["model"],
+            source,
             prof.sector if prof else None,
             prof.niche if prof else None,
             prof.offers if prof else None,
@@ -792,16 +1147,40 @@ def _save_result(conn, res: dict[str, Any]) -> None:
     )
 
 
-def select_profile_targets(conn, limit: int = 500, skip_claude: bool = True) -> list[str]:
-    """Select pending real-company homepages (`51-500` in GB/IN/US first) for Gemma extraction."""
-    claude_clause = ""
+def select_profile_targets(
+    conn,
+    limit: int = 500,
+    skip_claude: bool = True,
+    *,
+    require_team_page: bool = False,
+    exclude_domains: list[str] | None = None,
+) -> list[str]:
+    """Select pending real-company homepages (`51-500` in GB/IN/US first) for extraction."""
+    if limit <= 0:
+        return []
+    clauses: list[str] = []
+    params: list[Any] = []
     if skip_claude:
-        claude_clause = """
-            AND NOT EXISTS (
+        clauses.append(
+            """AND NOT EXISTS (
                 SELECT 1 FROM kb.teach_label t
                 WHERE t.domain = l.domain AND t.model = 'claude'
                   AND t.pages_read IS NOT NULL AND t.real_page IS TRUE AND t.error IS NULL
             )"""
+        )
+    if require_team_page:
+        clauses.append(
+            """AND EXISTS (
+                SELECT 1 FROM kb.company_page cp
+                WHERE cp.domain = l.domain AND cp.kind = 'team'
+                  AND length(trim(coalesce(cp.text, ''))) > 0
+            )"""
+        )
+    if exclude_domains:
+        clauses.append("AND NOT (l.domain = ANY(%s))")
+        params.append(exclude_domains)
+    params.append(limit)
+    extra_sql = "\n              ".join(clauses)
     rows = conn.execute(
         f"""SELECT l.domain
             FROM kb.company_label l
@@ -820,7 +1199,7 @@ def select_profile_targets(conn, limit: int = 500, skip_claude: bool = True) -> 
                         AND g.error NOT LIKE 'ReadTimeout%%'
                     ))
               )
-              {claude_clause}
+              {extra_sql}
             ORDER BY (p.iso2 = ANY(ARRAY['GB', 'IN', 'US'])) DESC NULLS LAST,
                      (coalesce(nullif(regexp_replace(split_part(p.size, '-', 1),
                          '[^0-9]', '', 'g'), '')::int, 0) BETWEEN 51 AND 500) DESC,
@@ -828,13 +1207,13 @@ def select_profile_targets(conn, limit: int = 500, skip_claude: bool = True) -> 
                          '[^0-9]', '', 'g'), '')::int, 0) DESC,
                      l.domain
             LIMIT %s""",  # noqa: S608
-        (limit,),
+        tuple(params),
     ).fetchall()
     return [r[0] for r in rows]
 
 
 def sync_sector_confidence(conn, domains: list[str] | None = None) -> dict[str, int]:
-    """Mark `high confidence` where classifier `sector` == Gemma `sector`, else `review`."""
+    """Mark `high confidence` where classifier `sector` == extracted `sector`, else `review`."""
     has_sector = conn.execute(
         """SELECT 1 FROM information_schema.columns
            WHERE table_schema = 'kb' AND table_name = 'company_label' AND column_name = 'sector'"""
@@ -886,6 +1265,12 @@ def _ist_deadline(stop_ist: str | None) -> float | None:
     return target.timestamp()
 
 
+def _resolve_groq_key(settings) -> str:
+    cfg_key = getattr(settings, "groq_api_key", None)
+    val = cfg_key.get_secret_value().strip() if cfg_key is not None else ""
+    return val or os.environ.get("GROQ_API_KEY", "").strip()
+
+
 def run_gemma_profiles(
     conn,
     *,
@@ -893,19 +1278,37 @@ def run_gemma_profiles(
     models: list[str] | None = None,
     skip_claude: bool = True,
     stop_ist: str | None = None,
+    groq_models: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run isolated Gemma 4 extraction on real company pages (26b preferred)."""
+    """Run isolated Gemma 4 + Groq extraction on real company pages (26b + team-prioritized Groq)."""
     s = get_settings()
     api_key = s.google_ai_api_key.get_secret_value().strip()
     if not api_key:
         raise RuntimeError("WEBDATA_GOOGLE_AI_API_KEY is not configured")
     chosen = [m.strip() for m in (models or ["gemma-4-26b-a4b-it", "gemma-4-31b-it"]) if m.strip()]
+    groq_key = _resolve_groq_key(s)
+    if groq_models is None:
+        raw_groq = list(getattr(s, "groq_models", []) or []) if groq_key else []
+    else:
+        raw_groq = list(groq_models)
+    chosen_groq = [m.strip() for m in raw_groq if m.strip()] if groq_key else []
+
     conn.execute(SCHEMA_SQL)
-    domains = select_profile_targets(conn, limit=limit, skip_claude=skip_claude)
+    budget = DailyRequestBudget(cap=GROQ_DAILY_REQUEST_CAP)
+    team_domains: list[str] = []
+    if GROQ_TEAM_MODEL in chosen_groq and budget.remaining(GROQ_TEAM_MODEL) > 0:
+        team_limit = min(limit, budget.remaining(GROQ_TEAM_MODEL))
+        team_domains = select_profile_targets(
+            conn, limit=team_limit, skip_claude=skip_claude, require_team_page=True
+        )
+    domains = select_profile_targets(
+        conn, limit=limit, skip_claude=skip_claude, exclude_domains=team_domains or None
+    )
+    team_items = _load_company_inputs(conn, team_domains)
     items = _load_company_inputs(conn, domains)
     t0 = time.monotonic()
     res_list: list[dict[str, Any]] = []
-    if items:
+    if items or team_items:
         res_list = asyncio.run(
             _run_gemma_items(
                 items,
@@ -913,21 +1316,30 @@ def run_gemma_profiles(
                 api_key,
                 lambda res: _save_result(conn, res),
                 deadline_wall=_ist_deadline(stop_ist),
+                groq_models=chosen_groq,
+                groq_api_key=groq_key,
+                team_items=team_items,
+                groq_budget=budget,
             )
         )
-    conf = sync_sector_confidence(conn, domains=domains)
+    all_domains = [*team_domains, *domains]
+    conf = sync_sector_confidence(conn, domains=all_domains)
     per_model = Counter(r["model"] for r in res_list if not r.get("error"))
-    quota_hit = any((r.get("error") or "").startswith("daily limit hit") for r in res_list)
-    all_daily_exhausted = bool(res_list) and quota_hit and all(
-        bool(r.get("error")) for r in res_list
+    google_set = set(chosen)
+    google_results = [r for r in res_list if r.get("model") in google_set]
+    google_quota_hit = any((r.get("error") or "").startswith("daily limit hit") for r in google_results)
+    all_daily_exhausted = bool(google_results) and google_quota_hit and all(
+        bool(r.get("error")) for r in google_results
     )
     return {
         "quota_exhausted": all_daily_exhausted,
-        "selected": len(domains),
+        "selected": len(all_domains),
+        "selected_team": len(team_domains),
         "processed": len(res_list),
         "succeeded": sum(1 for r in res_list if not r.get("error")),
         "errors": sum(1 for r in res_list if r.get("error")),
         "per_model": dict(per_model),
+        "groq_remaining": {m: budget.remaining(m) for m in chosen_groq},
         "sector_confidence": conf,
         "elapsed_s": round(time.monotonic() - t0, 1),
     }

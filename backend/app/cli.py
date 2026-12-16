@@ -595,13 +595,20 @@ def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550,
         print(f"Loaded {u:,} UK Companies House officer rows into kb.company_person.")
 
 
-def kb_gemma_profiles(limit: int, models: str, include_claude: bool, stop_ist: str | None) -> None:
+def kb_gemma_profiles(
+    limit: int,
+    models: str,
+    include_claude: bool,
+    stop_ist: str | None,
+    groq_models: str | None = None,
+) -> None:
     import psycopg
 
     from app.kb import gemma_profile
     from app.kb.pdl import kb_dsn
 
     model_list = [m.strip() for m in models.split(",") if m.strip()]
+    groq_list = None if groq_models is None else [m.strip() for m in groq_models.split(",") if m.strip()]
     with psycopg.connect(kb_dsn(), autocommit=True) as conn:
         stats = gemma_profile.run_gemma_profiles(
             conn,
@@ -609,6 +616,7 @@ def kb_gemma_profiles(limit: int, models: str, include_claude: bool, stop_ist: s
             models=model_list,
             skip_claude=not include_claude,
             stop_ist=stop_ist,
+            groq_models=groq_list,
         )
     print(f"Gemma profile batch: {stats}")
 
@@ -1481,6 +1489,7 @@ def main() -> None:
     p.add_argument("--models", default="gemma-4-26b-a4b-it,gemma-4-31b-it", help="comma-separated Gemma models")
     p.add_argument("--include-claude", action="store_true", help="also run domains with multi-page Claude rows")
     p.add_argument("--stop-ist", default=None, help="stop cleanly at HH:MM IST (e.g. 18:50)")
+    p.add_argument("--groq-models", default=None, help="comma-separated Groq models (empty string disables)")
     p = sub.add_parser("kb-gemma-bench", help="benchmark Gemma 4 vs Sonnet on real profile pages")
     p.add_argument("--limit", type=int, default=300, help="number of Sonnet rows to compare (default 300)")
     p.add_argument("--seed", type=int, default=42, help="deterministic sampling seed (default 42)")
@@ -1571,7 +1580,7 @@ def main() -> None:
     if args.cmd == "kb-load-people":
         return kb_load_people(args.refresh, args.sec_officers, args.limit, args.uk_officers)
     if args.cmd == "kb-gemma-profiles":
-        return kb_gemma_profiles(args.limit, args.models, args.include_claude, args.stop_ist)
+        return kb_gemma_profiles(args.limit, args.models, args.include_claude, args.stop_ist, args.groq_models)
     if args.cmd == "kb-gemma-bench":
         return kb_gemma_bench(args.limit, args.seed, args.out, args.no_embed)
     if args.cmd == "kb-link-registers":

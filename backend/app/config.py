@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     llm_preferred_models: list[str] = Field(default_factory=list)
     google_ai_api_key: SecretStr = SecretStr("")
     google_models: list[str] = Field(default_factory=lambda: ["gemma-4-31b-it", "gemma-4-26b-a4b-it"])
+    groq_api_key: SecretStr = SecretStr("")
+    groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
 
     # Job limits (org overrides can only lower these)
     max_pages_per_job: int = 2000
