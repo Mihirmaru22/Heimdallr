@@ -165,7 +165,7 @@ export class GlobeScene {
   private moonBody: THREE.Mesh;
   private moonMat: THREE.MeshStandardMaterial;
   private moonSun: THREE.DirectionalLight;
-  private moonHalo: THREE.Mesh;
+  private moonHalo: THREE.Sprite;
   private moonLabel: HTMLDivElement;
   private moonFlash = 0;
   private moonPhase = 0.5; // lit fraction shown now, eased toward moonTarget
@@ -396,26 +396,19 @@ export class GlobeScene {
     // the stage is unlit. The sun's angle sets the phase.
     this.moon = new THREE.Group();
     this.moon.position.copy(this.moonBase);
-    this.moonMat = new THREE.MeshStandardMaterial({ color: 0xf3e6d2, roughness: 0.95, metalness: 0,
-      emissive: 0x2a2f3a, emissiveIntensity: 0.55 });
-    this.moonBody = new THREE.Mesh(new THREE.SphereGeometry(0.17, 64, 40), this.moonMat);
-    // Craters: a few darker dots pressed into the surface, so the phase reads as a body, not a disc.
-    const pos = this.moonBody.geometry.getAttribute("position") as THREE.BufferAttribute;
-    const craters = Array.from({ length: 9 }, (_, i) => new THREE.Vector3(Math.sin(i * 2.4), Math.cos(i * 1.7), Math.sin(i * 0.9 + 1)).normalize());
-    const v = new THREE.Vector3();
-    for (let i = 0; i < pos.count; i++) {
-      v.fromBufferAttribute(pos, i);
-      const n = v.clone().normalize();
-      const dent = craters.reduce((m, c, k) => Math.max(m, Math.max(0, n.dot(c) - (0.93 - (k % 3) * 0.02)) * 0.35), 0);
-      v.multiplyScalar(1 - dent);
-      pos.setXYZ(i, v.x, v.y, v.z);
-    }
-    this.moonBody.geometry.computeVertexNormals();
-    this.moonHalo = new THREE.Mesh(new THREE.RingGeometry(0.2, 0.208, 64), new THREE.MeshBasicMaterial({
-      color: STAGE.found, transparent: true, opacity: 0.25, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }));
-    this.moonSun = new THREE.DirectionalLight(0xffffff, 2.4);
+    // A real moon face: grey highlands, dark seas and craters, painted once on a canvas (see moonSurface).
+    const surface = moonSurface();
+    this.moonMat = new THREE.MeshStandardMaterial({ map: surface, bumpMap: surface, bumpScale: 1.2, roughness: 1, metalness: 0,
+      emissive: 0x161a22, emissiveIntensity: 0.35 });
+    this.moonBody = new THREE.Mesh(new THREE.SphereGeometry(0.17, 96, 64), this.moonMat);
+    // Turn the face with the seas toward the camera, as the real moon always shows us the same side.
+    this.moonBody.rotation.set(0.1, -Math.PI / 2, 0);
+    this.moonHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xdfe6f0, transparent: true,
+      opacity: 0.3, depthWrite: false, blending: THREE.AdditiveBlending }));
+    this.moonHalo.scale.setScalar(0.5);
+    this.moonSun = new THREE.DirectionalLight(0xfff6ea, 3.2);
     this.moonSun.target = this.moonBody;
-    this.moon.add(this.moonBody, this.moonHalo, this.moonSun);
+    this.moon.add(this.moonHalo, this.moonBody, this.moonSun);
     this.scene.add(this.moon);
     this.moonLabel = this.makeLabel("moon", "Brahman");
     this.setMoon(null);
@@ -827,12 +820,10 @@ export class GlobeScene {
     const side = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), toCam).normalize();
     this.moonSun.position.copy(toCam.multiplyScalar(Math.cos(phi)).add(side.multiplyScalar(Math.sin(phi)))).multiplyScalar(3);
     this.moonFlash = Math.max(0, this.moonFlash - dt * 1.2);
-    this.moonMat.emissiveIntensity = 0.55 + this.moonFlash * 0.9;
-    this.moonBody.rotation.y += dt * 0.05;
+    this.moonMat.emissiveIntensity = 0.35 + this.moonFlash * 1.6;
     this.moon.position.set(this.moonBase.x, this.moonBase.y + Math.sin(t * 0.35) * 0.02, this.moonBase.z);
-    this.moonHalo.lookAt(this.camera.position);
-    (this.moonHalo.material as THREE.MeshBasicMaterial).opacity = (this.moonUsed ? 0.22 : 0.08) + this.moonFlash * 0.5;
-    this.moonHalo.scale.setScalar(1 + this.moonFlash * 0.25);
+    this.moonHalo.material.opacity = (this.moonUsed ? 0.06 + 0.1 * this.moonPhase : 0.03) + this.moonFlash * 0.4;
+    this.moonHalo.scale.setScalar(0.5 * (1 + this.moonFlash * 0.2));
     this.vaultFlash = Math.max(0, this.vaultFlash - dt * 1.4);
     this.vault.scale.setScalar(1 + this.vaultFlash * 0.6);
     this.vault.rotation.y += dt * 0.6;
@@ -997,4 +988,77 @@ export class GlobeScene {
     const source = this.demoSources[Math.floor(Math.random() * this.demoSources.length)];
     this.feed({ id: 0, kind, site: kind === "search" ? null : site, source }, true);
   }
+}
+
+// The moon's surface as an equirectangular canvas: grey highlands with fine grain, a cluster of dark seas
+// (maria) on the side that faces the camera, and craters with a shadowed floor and a lit rim, a few with
+// bright rays. Seeded, so it is the same moon on every load.
+function moonSurface(): THREE.CanvasTexture {
+  const W = 1024, H = 512;
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d")!;
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+  g.fillStyle = "#a9a59d";
+  g.fillRect(0, 0, W, H);
+  // Grain.
+  const img = g.getImageData(0, 0, W, H);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const n = (rnd() - 0.5) * 14;
+    img.data[i] += n; img.data[i + 1] += n; img.data[i + 2] += n;
+  }
+  g.putImageData(img, 0, 0);
+  const blob = (x: number, y: number, r: number, col: string, a: number) => {
+    const grad = g.createRadialGradient(x, y, 0, x, y, r);
+    grad.addColorStop(0, `rgba(${col},${a})`);
+    grad.addColorStop(0.65, `rgba(${col},${a * 0.8})`);
+    grad.addColorStop(1, `rgba(${col},0)`);
+    g.fillStyle = grad;
+    g.beginPath(); g.ellipse(x, y, r, r * (0.7 + rnd() * 0.5), rnd() * Math.PI, 0, Math.PI * 2); g.fill();
+  };
+  // Seas: around longitude 0 (x = W/2), which faces the camera.
+  const seas: [number, number, number][] = [[0.47, 0.33, 70], [0.53, 0.38, 60], [0.58, 0.46, 52], [0.43, 0.45, 48],
+    [0.5, 0.52, 40], [0.41, 0.6, 58], [0.56, 0.6, 34], [0.62, 0.36, 30], [0.37, 0.38, 40]];
+  for (const [x, y, r] of seas) blob(x * W, y * H, r, "70,69,66", 0.55);
+  for (let k = 0; k < 40; k++) blob((0.35 + rnd() * 0.32) * W, (0.25 + rnd() * 0.45) * H, 8 + rnd() * 22, "74,72,68", 0.25);
+  // Craters: shadowed floor, lit rim toward the upper left.
+  const crater = (x: number, y: number, r: number) => {
+    g.fillStyle = `rgba(70,68,64,${0.12 + 0.18 * Math.min(1, r / 8)})`;
+    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    g.lineWidth = Math.max(0.6, r * 0.18);
+    g.strokeStyle = "rgba(225,221,213,0.28)";
+    g.beginPath(); g.arc(x, y, r, Math.PI * 0.9, Math.PI * 1.9); g.stroke();
+    g.strokeStyle = "rgba(45,43,40,0.22)";
+    g.beginPath(); g.arc(x, y, r, Math.PI * 1.9, Math.PI * 2.9); g.stroke();
+  };
+  for (let k = 0; k < 900; k++) crater(rnd() * W, (0.06 + rnd() * 0.88) * H, 0.6 + Math.pow(rnd(), 5) * 12);
+  // A few young craters with bright rays.
+  for (const [x, y, r] of [[0.48, 0.78, 7], [0.4, 0.3, 5], [0.6, 0.28, 4]] as [number, number, number][]) {
+    g.strokeStyle = "rgba(240,236,228,0.18)";
+    for (let k = 0; k < 18; k++) {
+      const a = rnd() * Math.PI * 2, len = r * (6 + rnd() * 14);
+      g.lineWidth = 1 + rnd() * 1.5;
+      g.beginPath(); g.moveTo(x * W, y * H); g.lineTo(x * W + Math.cos(a) * len, y * H + Math.sin(a) * len * 0.6); g.stroke();
+    }
+    g.fillStyle = "rgba(245,242,235,0.9)";
+    g.beginPath(); g.arc(x * W, y * H, r, 0, Math.PI * 2); g.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function glowTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = c.height = 128;
+  const g = c.getContext("2d")!;
+  const grad = g.createRadialGradient(64, 64, 20, 64, 64, 64);
+  grad.addColorStop(0, "rgba(255,255,255,0.7)");
+  grad.addColorStop(0.5, "rgba(255,255,255,0.12)");
+  grad.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
 }
