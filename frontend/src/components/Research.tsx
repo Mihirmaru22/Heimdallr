@@ -59,6 +59,30 @@ function group(lines: Activity[]): Block[] {
   return [...blocks.values()].sort((a, b) => a.first - b.first);
 }
 
+// Brahman's record in this run, from the run's own steps: every company it supplied, and for each one the
+// run's last decision about it. Served straight from Brahman (all details already proven) counts as proven.
+function brahmanTally(lines: Activity[]) {
+  const supplied = new Set<string>();
+  const verdict = new Map<string, "proven" | "unconfirmed">();
+  for (const l of lines) {
+    const site = l.data.site;
+    if (!site) continue;
+    if (l.data.source === "brahman") {
+      if (l.data.kind === "queued") supplied.add(site);
+      if (l.data.kind === "kept") { supplied.add(site); verdict.set(site, "proven"); }
+    } else if (!l.data.source && supplied.has(site) && (l.data.kind === "kept" || l.data.kind === "dropped")) {
+      verdict.set(site, l.data.kind === "kept" ? "proven" : "unconfirmed");
+    }
+  }
+  let proven = 0, unconfirmed = 0;
+  for (const v of verdict.values()) v === "proven" ? proven++ : unconfirmed++;
+  return { supplied: supplied.size, proven, unconfirmed };
+}
+
+// Plain words for the job states a person sees while a run is moving.
+const STATE_WORDS: Record<string, string> = { planning: "finding companies", queued: "starting to read", running: "reading sites",
+  validating_results: "checking rows", waiting_quota: "waiting for free model quota" };
+
 function useSteady<T>(value: T, holdMs: number): T {
   const [shown, setShown] = useState(value);
   const since = useRef(0);
@@ -211,6 +235,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
   const blocks = useMemo(() => group(lines), [lines]);
   // The globe draws the same lines: a beam per search, a dot per page read, a flare per site kept.
   // In a replay every line is new to the viewer, so it is handed over without its old timestamp and animates.
+  const moon = useMemo(() => brahmanTally(lines), [lines]);
   const signals = useMemo(() => lines.map((l) => ({ id: l.id, kind: l.data.kind, site: l.data.site,
     source: (l.data.source as string | undefined) ?? null, at: replay ? undefined : l.created_at })), [lines, replay != null]);
   const [all, setAll] = useState(false);
@@ -228,6 +253,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
   const current = useSteady(lines.at(-1), replay ? 1200 : 0);
   const quiet = current ? Math.max(0, Math.round((now - at(current)) / 1000)) : 0;
 
+  const searchReads = lines.filter((l) => l.data.source && l.data.kind === "read").length;
   const evidence = lines.filter((l) => l.data.source && (l.data.kind === "kept" || l.data.kind === "dropped"));
   const accepted = evidence.filter((l) => l.data.kind === "kept").length;
   const sources = blocks.filter((b) => b.type === "source").length;
@@ -240,18 +266,21 @@ export default function Research({ lines, live, state, title, question, elapsed,
   return (
     <section className="rs" aria-label="Live research">
       <div className="rs-stage force-dark">
-      <LazyGlobe signals={signals} focus={focus} className="rs-globe" />
+      <LazyGlobe signals={signals} focus={focus} framed moon={moon} className="rs-globe" />
       <div className="rs-scrim" aria-hidden />
       <div className="rs-stage-grid">
       <header className="rs-top">
         <div className="rs-title-block">
           {crumbs}
-          <h1>{title}</h1>
-          {question && question !== title && <p className="rs-question">“{question}”</p>}
+          {/* A title cut from the question would say the same thing twice: show the question once, in full on hover. */}
+          {question && question.startsWith(title.replace(/[.…\s]+$/, ""))
+            ? <h1 title={question}>{question}</h1>
+            : <><h1 title={title}>{title}</h1>
+              {question && question !== title && <p className="rs-question" title={question}>“{question}”</p>}</>}
         </div>
         <div className="rs-top-right">
           <span className={`rs-state ${moving ? "is-live" : ""}`}><span className="rs-state-dot" aria-hidden />
-            {replay ? `replay · ${replay.speed < 10 ? replay.speed.toFixed(1) : Math.round(replay.speed)}× speed` : state.replace(/_/g, " ")}</span>
+            {replay ? `replay · ${replay.speed < 10 ? replay.speed.toFixed(1) : Math.round(replay.speed)}× speed` : STATE_WORDS[state] ?? state.replace(/_/g, " ")}</span>
           {replay
             ? <Elapsed elapsed={createdAt ? Math.max(0, (replay.now - new Date(createdAt).getTime()) / 1000) : null} since={null} live={false} now={now} />
             : <Elapsed elapsed={elapsed} since={createdAt} live={live} now={now} />}
@@ -309,6 +338,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
       <div className="rs-legend" aria-hidden>
         <span><i className="lg search" />search</span><span><i className="lg seen" />page read</span><span><i className="lg kept" />kept</span>
         <span><i className="lg found" />detail found</span><span><i className="lg dropped" />dropped</span>
+        <span title="Brahman, our company database. The lit part is how much of what it supplied this run was proven."><i className="lg moon" />moon: Brahman, lit = share proven</span>
         {focus.length > 0 && <span><i className="lg focus" />{focus.join(", ")}</span>}
       </div>
       </div>
@@ -330,6 +360,8 @@ export default function Research({ lines, live, state, title, question, elapsed,
         <aside className="rs-rail" aria-label="Run totals">
           {stats.length > 0 && <div className="rs-rail-card">
             <span className="rs-label">Totals</span>
+            {state === "planning" && <p className="muted small rs-note">These count the company websites the run reads.
+              They start once the search above has picked the companies; the searches have opened {searchReads.toLocaleString()} page{searchReads === 1 ? "" : "s"} so far.</p>}
             <dl className="rs-stats">
               {stats.map(({ label, value, cls = "", hint }) => (
                 <div key={label} className={`rs-stat ${cls}`} title={hint}><dt>{label}</dt><dd className="mono"><AnimatedNumber value={value} /></dd></div>

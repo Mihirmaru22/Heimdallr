@@ -415,6 +415,11 @@ button:hover:not(:disabled) .ico-go, .btn:hover .ico-go { transform: translateX(
 .globe-label span, .globe-label b { position: relative; }
 .globe-label.sat { margin: -26px 0 0 10px; color: #9cc7ff; }
 .globe-label.sat::before { content: ""; position: absolute; left: -10px; top: 50%; width: 8px; height: 1px; background: currentColor; opacity: .6; }
+.globe-label.moon { margin: 0 0 0 -90px; width: 180px; text-align: center; white-space: normal; color: #f3e6d2; display: grid; gap: 1px; }
+.globe-label.moon b { font-family: var(--f-display); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; }
+.globe-label.moon span { color: #cdbfa9; }
+.globe-label.moon.idle { color: #8d96a3; }
+.globe-label.moon.idle span { color: #6d7580; }
 .globe-label.site { margin: -12px 0 0 12px; padding: 3px 8px; border-radius: 6px; background: rgba(255, 122, 69, .16); border: 1px solid rgba(255, 122, 69, .5);
   color: #ffe0d1; box-shadow: 0 0 18px rgba(255, 122, 69, .35); }
 .globe-label.site::before { content: "kept "; color: #ff9466; }
@@ -473,6 +478,7 @@ button:hover:not(:disabled) .ico-go, .btn:hover .ico-go { transform: translateX(
 .lg { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
 .lg.seen { background: #eaf1fb; } .lg.kept { background: #ff7a45; box-shadow: 0 0 8px #ff7a45; } .lg.found { background: #ffc56b; }
 .lg.dropped { background: #4a515c; } .lg.search { background: #69b0ff; box-shadow: 0 0 8px #69b0ff; } .lg.focus { background: rgba(255, 122, 69, .55); }
+.lg.moon { background: linear-gradient(90deg, #f3e6d2 55%, #2a2f3a 55%); box-shadow: 0 0 6px rgba(243, 230, 210, .6); }
 
 .feed-panel { position: relative; border-radius: var(--r); border: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow); display: flex; flex-direction: column; min-width: 0; margin-bottom: 20px; }
 .export-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 18px; align-items: center; }
