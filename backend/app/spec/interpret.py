@@ -171,11 +171,11 @@ def interpret(request: str, start_urls: list[str] | None = None) -> ExtractionSp
 
     providers: list = ["seeds"] if urls else []
     if not urls and (industry or region or countries):
-        # Wikidata gives name + website for well-known firms; SearXNG (when configured) finds the rest.
-        providers = ["wikidata", "searxng"]
+        # Brahman KB comes first as database of record; live sources fill what is missing.
+        providers = ["brahman", "wikidata", "searxng"]
         if ("US" in countries or region == "north_america") and not is_tech_niche(industry):
             # SEC lists every US-listed company by industry code; a registry goes before web search.
-            providers = ["wikidata", "sec_edgar", "searxng"]
+            providers = ["brahman", "wikidata", "sec_edgar", "searxng"]
         if industry:
             # GLEIF (every country) finds companies whose legal name carries the industry word.
             providers.insert(-1, "gleif")

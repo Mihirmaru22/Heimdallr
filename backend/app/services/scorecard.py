@@ -24,7 +24,7 @@ from app.crawl.urlnorm import registered_domain
 from app.evidence.products import product_for
 from app.extract.deterministic import NARROW_MAILBOX_RE, NOT_CONTACT_RE, PERSONAL_MAILBOX_RE, ROLE_WORD_RE
 from app.extract.records import CONTACT_HINTS
-from app.models import CrawlJob, DiscoveredUrl, Evidence, ExtractedRecord, ExtractionSchema, FetchedPage
+from app.models import CrawlJob, DiscoveredUrl, Evidence, ExtractedRecord, ExtractionSchema, FetchedPage, FieldValue
 
 NAME_NOISE = {"inc", "corp", "corporation", "co", "company", "companies", "holding", "holdings", "group", "ltd",
               "plc", "sa", "nv", "ag", "se", "llc", "lp", "the", "and", "of", "international", "de"}
@@ -90,8 +90,14 @@ def score_job(db, job_id: uuid.UUID, key: dict[str, Any] | None = None) -> dict[
 
     recs = db.execute(select(ExtractedRecord).where(ExtractedRecord.job_id == job_id)).scalars().all()
     included = [r for r in recs if not r.excluded]
+    origins = _record_origins(db, job_id, included, urls)
     out["records"] = str(len(recs))
     out["records included"] = str(len(included))
+    if included:
+        orig_counts = Counter(origins.get(r.id, "live") for r in included)
+        out["records: source breakdown"] = ", ".join(
+            f"{lbl} {orig_counts[lbl]}" for lbl in ("Brahman", "Brahman+live", "live") if orig_counts.get(lbl)
+        ) or "-"
 
     # --- record quality --------------------------------------------------------------------------------
     n = len(included)
@@ -143,7 +149,7 @@ def score_job(db, job_id: uuid.UUID, key: dict[str, Any] | None = None) -> dict[
 
     # --- answer key ------------------------------------------------------------------------------------
     if key:
-        out.update(_against_key(included, key))
+        out.update(_against_key(included, key, origins))
         out.update(_where_lost(db, job_id, recs, ev, key, out))
         # Before any page is read: did each expected company reach a source's list at all (app.services.candidates).
         from app.services.candidates import candidate_recall, scorecard_rows
@@ -181,12 +187,55 @@ def _match(rec: ExtractedRecord, entry: dict[str, Any]) -> bool:
     return False
 
 
-def _against_key(included: list[ExtractedRecord], key: dict[str, Any]) -> dict[str, str]:
+def _record_origins(db, job_id: uuid.UUID, included: list[ExtractedRecord], urls) -> dict[uuid.UUID, str]:
+    """Tag each record as Brahman, Brahman+live, or live from seed & selected field provenance."""
+    if not included:
+        return {}
+    rec_ids = [r.id for r in included]
+    fv_rows = db.execute(select(FieldValue.record_id, FieldValue.method).where(
+        FieldValue.record_id.in_(rec_ids), FieldValue.selected.is_(True))).all()
+    methods_by_rec: dict[uuid.UUID, set[str]] = {}
+    for rid, method in fv_rows:
+        if method and method not in ("none", "validation"):
+            methods_by_rec.setdefault(rid, set()).add(method)
+    seed_by_site = {registered_domain(u.url): u.method for u in urls if u.depth == 0}
+    live_pages_by_site = {
+        registered_domain(p.final_url)
+        for p in db.execute(select(FetchedPage.final_url, FetchedPage.content_type).where(
+            FetchedPage.job_id == job_id)).all()
+        if p.content_type != "application/x-brahman-kb"
+    }
+    # Check url separately for clean lookup (FetchedPage has final_url, content_type).
+    out: dict[uuid.UUID, str] = {}
+    for r in included:
+        site = registered_domain(str(r.data.get("website_url") or "")) if r.data.get("website_url") else ""
+        methods = methods_by_rec.get(r.id, set())
+        from_brahman = ("brahman" in methods) or (seed_by_site.get(site) == "brahman") or any(
+            str(s).startswith("brahman://") for s in (r.source_urls or []))
+        has_live = any(m != "brahman" for m in methods) or (site in live_pages_by_site)
+        if from_brahman and has_live:
+            out[r.id] = "Brahman+live"
+        elif from_brahman:
+            out[r.id] = "Brahman"
+        else:
+            out[r.id] = "live"
+    return out
+
+
+def _against_key(included: list[ExtractedRecord], key: dict[str, Any],
+                 origins: dict[uuid.UUID, str] | None = None) -> dict[str, str]:
     must = key.get("must_include") or []
     must_not = key.get("must_exclude") or []
     found = [(e, next((r for r in included if _match(r, e)), None)) for e in must]
     hits = [(e, r) for e, r in found if r is not None]
+    origins = origins or {}
+    hit_origins = [(e, origins.get(r.id, "live")) for e, r in hits]
+    brahman_hits = sum(1 for _e, o in hit_origins if o in ("Brahman", "Brahman+live"))
+    live_only_hits = sum(1 for _e, o in hit_origins if o == "live")
     out = {"key: must-have companies found": _pct(len(hits), len(must)),
+           "key: must-have from Brahman": _pct(brahman_hits, len(must)),
+           "key: must-have live-only": _pct(live_only_hits, len(must)),
+           "key: answer row sources": ", ".join(f"{e['company']} [{o}]" for e, o in hit_origins) or "-",
            "key: missing": ", ".join(e["company"] for e, r in found if r is None) or "-"}
     provisional = [e for e in must if e.get("evidence_status") == "guess"]
     unresolved = [e for e in must if e.get("evidence_status") == "unresolved"]

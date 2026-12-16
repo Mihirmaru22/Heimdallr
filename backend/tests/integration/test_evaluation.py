@@ -8,7 +8,7 @@ from app.models import CrawlJob, ExtractionSchema
 from app.services import evaluation, pipeline
 from tests.integration.test_pipeline import make_job
 
-PROOF = ["sec_filings", "vendor_archive", "case_studies", "news"]
+PROOF = ["brahman", "sec_filings", "vendor_archive", "case_studies", "news"]
 
 
 def test_runs_of_a_question_are_scored_oldest_first_with_their_code(db_clean, crawl_env, tmp_path, monkeypatch):

@@ -8,6 +8,7 @@ Passing robots.txt is not a statement that crawling is legally permitted.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -49,7 +50,8 @@ class RobotsCache:
             if exc.kind == "content_type":
                 return "allow_all"
             return f"disallow_all:{exc.kind}"
-        return Protego.parse(result.body[:500_000].decode("utf-8", errors="replace"))
+        text = result.body[:500_000].decode("utf-8", errors="replace")
+        return await asyncio.to_thread(Protego.parse, text)
 
     async def check(self, url: str) -> RobotsDecision:
         if not self.enabled:
@@ -57,6 +59,8 @@ class RobotsCache:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         if origin not in self._rules:
+            if len(self._rules) >= 2000:
+                self._rules.pop(next(iter(self._rules)))
             self._rules[origin] = await self._load(origin)
         rules = self._rules[origin]
         if rules == "allow_all":

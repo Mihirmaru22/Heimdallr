@@ -5,7 +5,7 @@ import json
 from app.llm.openrouter import LLMUnavailable, Reply
 from app.spec.planner import plan_spec
 
-PROOF = ["sec_filings", "vendor_archive", "case_studies", "news"]
+PROOF = ["brahman", "sec_filings", "vendor_archive", "case_studies", "news"]
 
 
 class FakeRouter:
@@ -86,7 +86,7 @@ async def test_the_model_cannot_set_limits_or_providers():
                          "max_results": 1000, "providers": ["seeds"], "crawl": {"max_pages": 999999},
                          "details": ["phone"]})
     spec, _by, _notes = await plan_spec("pharma companies in india", [], router)
-    assert spec.crawl.max_pages == 2000 and spec.discovery.providers == ["wikidata", "gleif", "searxng"]
+    assert spec.crawl.max_pages == 2000 and spec.discovery.providers == ["brahman", "wikidata", "gleif", "searxng"]
 
 
 async def test_no_model_or_a_bad_answer_falls_back_to_the_rules():
@@ -148,7 +148,7 @@ async def test_a_form_with_a_product_gets_proof_sources_and_the_product_s_other_
     d = spec.discovery
     assert by == "form" and d.technology == "Guidewire" and d.industry == "insurance" and d.countries == ["US"]
     assert d.technology_aliases == ["Guidewire PolicyCenter", "Guidewire ClaimCenter"]
-    assert d.providers[:4] == PROOF
+    assert d.providers[:5] == PROOF
     assert "uses_technology" in [f.name for f in spec.fields]
     assert any("written proof" in n for n in notes)
     # No model: the typed name alone, still a technology question.

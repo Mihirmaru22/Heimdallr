@@ -26,7 +26,8 @@ API_LOG = Path(__file__).resolve().parents[2] / "var" / "logs" / "api.log"
 # start.sh writes one line per start: "===== start.sh run 2026-10-22 16:56:06 +0530 <branch> <commit> - <subject> ====="
 MARKER = re.compile(r"===== start\.sh run (\S+ \S+ [+-]\d{4}) \S+ ([0-9a-f]{6,40}) - ")
 FINISHED = (S.completed, S.partially_completed)
-COLUMNS = ("key: must-have companies found", "key: rows that must not be there", "key: website correct",
+COLUMNS = ("key: must-have companies found", "key: must-have from Brahman", "key: must-have live-only",
+           "key: rows that must not be there", "key: website correct", "records: source breakdown",
            "included: email or phone", "records included", "time (s)")
 
 

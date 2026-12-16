@@ -227,10 +227,22 @@ def _run(job_id: uuid.UUID, job: CrawlJob, org: Organization, schema: Extraction
                   counters=counters)
             state = S.validating_results
         if state == S.validating_results:
+            from app.discovery.brahman import _eval_mode, write_back_job_findings
+
             stats = finalize_job(job_id, org_id, spec, limits["max_records_per_job"])
             # Every company the job came across gets one decision, made here from all its facts.
             outcomes = build_companies(job_id, org_id, spec)
             with session_scope(org_id) as db:
+                if _eval_mode():
+                    wb = {}
+                    log_event(db, org_id, job_id, "info", "Brahman KB write-back skipped (benchmark eval mode)")
+                else:
+                    wb = write_back_job_findings(db, job_id, spec)
+                if any(wb.values()):
+                    log_event(db, org_id, job_id, "info",
+                              f"Brahman KB write-back: {wb['tech_written']} tech proof(s) (heimdallr_proof), "
+                              f"{wb['pages_written']} page(s) (heimdallr_crawl), "
+                              f"{wb['homepages_written']} homepage(s) (heimdallr_live)")
                 job = db.get(CrawlJob, job_id)
                 counters = {**(job.counters or {}), **{f"records_{k}": v for k, v in stats.items() if k != "records"},
                             "extracted": stats["records"],
