@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import type { Activity } from "../api";
+import { useQuery } from "@tanstack/react-query";
+import { api, type Activity } from "../api";
 import { KIND, hue } from "./ActivityFeed";
 import { AnimatedNumber } from "./AnimatedNumber";
 import { duration } from "./ui";
@@ -235,7 +236,11 @@ export default function Research({ lines, live, state, title, question, elapsed,
   const blocks = useMemo(() => group(lines), [lines]);
   // The globe draws the same lines: a beam per search, a dot per page read, a flare per site kept.
   // In a replay every line is new to the viewer, so it is handed over without its old timestamp and animates.
-  const moon = useMemo(() => brahmanTally(lines), [lines]);
+  // Brahman's size for its planet: Postgres's own estimate, refreshed every 10 minutes on the server.
+  const brahman = useQuery({ queryKey: ["brahman-stats"], queryFn: () => api.get<{ companies: number | null }>("/brahman/stats"),
+    staleTime: 600_000, retry: false });
+  const tally = useMemo(() => brahmanTally(lines), [lines]);
+  const moon = useMemo(() => ({ ...tally, companies: brahman.data?.companies ?? null }), [tally, brahman.data?.companies]);
   const signals = useMemo(() => lines.map((l) => ({ id: l.id, kind: l.data.kind, site: l.data.site,
     source: (l.data.source as string | undefined) ?? null, at: replay ? undefined : l.created_at })), [lines, replay != null]);
   const [all, setAll] = useState(false);
@@ -338,7 +343,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
       <div className="rs-legend" aria-hidden>
         <span><i className="lg search" />search</span><span><i className="lg seen" />page read</span><span><i className="lg kept" />kept</span>
         <span><i className="lg found" />detail found</span><span><i className="lg dropped" />dropped</span>
-        <span title="Brahman, our company database. The lit part is how much of what it supplied this run was proven."><i className="lg moon" />moon: Brahman, lit = share proven</span>
+        <span title="Brahman, our own company database. Its gold dots show how much of what it supplied in this run was proven."><i className="lg moon" />Brahman planet: gold = share proven</span>
         {focus.length > 0 && <span><i className="lg focus" />{focus.join(", ")}</span>}
       </div>
       </div>

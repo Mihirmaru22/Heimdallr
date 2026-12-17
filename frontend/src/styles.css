@@ -423,7 +423,7 @@ button:hover:not(:disabled) .ico-go, .btn:hover .ico-go { transform: translateX(
 .globe-bars::after { bottom: 0; }
 .globe-bars.on::before, .globe-bars.on::after { height: 6.5%; }
 @media (prefers-reduced-motion: reduce) { .globe-bars { display: none; } }
-.globe-label.moon { margin: 0 0 0 -90px; width: 180px; text-align: center; white-space: normal; color: #f3e6d2; display: grid; gap: 1px; }
+.globe-label.moon { margin: 0 0 0 -140px; width: 280px; text-align: center; white-space: normal; color: #f3e6d2; display: grid; gap: 1px; }
 .globe-label.moon b { font-family: var(--f-display); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; }
 .globe-label.moon span { color: #cdbfa9; }
 .globe-label.moon.idle { color: #c3cad4; }

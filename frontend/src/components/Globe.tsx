@@ -27,7 +27,7 @@ export default function Globe({ signals, demo = false, focus, labels = true, hor
 
   useEffect(() => { scene.current?.setFinished(finished); }, [finished, demo, labels, horizon, framed]);
 
-  const moonKey = moon ? `${moon.supplied}/${moon.proven}/${moon.unconfirmed}` : "";
+  const moonKey = moon ? `${moon.supplied}/${moon.proven}/${moon.unconfirmed}/${moon.companies ?? ""}` : "";
   useEffect(() => { scene.current?.setMoon(moon ?? null); }, [moonKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const focusKey = (focus ?? []).join(",");

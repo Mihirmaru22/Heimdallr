@@ -55,3 +55,40 @@ async def llm_status(_user: User = Depends(current_user)) -> dict:
         return await router_.status()
     finally:
         await router_.aclose()
+
+
+_BRAHMAN_STATS: dict = {"at": 0.0, "body": None}
+
+
+@router.get("/api/v1/brahman/stats")
+def brahman_stats(_user: User = Depends(current_user)) -> dict:
+    """How many companies Brahman (kb.company_profile) holds, for the run page's Brahman planet.
+
+    Uses Postgres's own row estimate (instant even at millions of rows) and keeps it for 10 minutes.
+    None when the knowledge base can't be reached or isn't built.
+    """
+    import time
+
+    now = time.monotonic()
+    if _BRAHMAN_STATS["body"] is not None and now - _BRAHMAN_STATS["at"] < 600:
+        return _BRAHMAN_STATS["body"]
+    companies: int | None = None
+    try:
+        import psycopg
+
+        from app.kb.pdl import kb_dsn
+
+        with psycopg.connect(kb_dsn(), connect_timeout=3) as conn:
+            row = conn.execute(
+                "SELECT c.reltuples::bigint FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'kb' AND c.relname = 'company_profile'"
+            ).fetchone()
+            if row is not None:
+                companies = int(row[0])
+                if companies < 0:  # never analysed: count it once
+                    companies = int(conn.execute("SELECT count(*) FROM kb.company_profile").fetchone()[0])
+    except Exception:  # noqa: BLE001
+        companies = None
+    body = {"companies": companies}
+    _BRAHMAN_STATS.update(at=now, body=body)
+    return body
