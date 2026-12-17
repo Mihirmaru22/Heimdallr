@@ -1,0 +1,95 @@
+{
+  "question": "Insurance companies in the United States that use Guidewire",
+  "notes": "Set 2 benchmark (roadmap item 11, 2026-12-04). Every row is a Guidewire press release (or its Business Wire copy) naming a US carrier selecting, implementing or migrating Guidewire. Canadian carriers named in Guidewire releases are must_exclude (wrong country).",
+  "benchmark_source": "Guidewire press center, read 2026-12-04",
+  "must_include": [
+    {
+      "company": "GuideOne Insurance",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://www.guidewire.com/about/press-center/press-releases/20131003/guidewire-welcomes-guideone-50th-policycenter",
+      "evidence": "Guidewire Welcomes GuideOne, 50th PolicyCenter Customer"
+    },
+    {
+      "company": "Capital Insurance Group",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://www.guidewire.com/about/press-center/press-releases/20240711/capital-insurance-group-migrates-guidewire-insurancesuite-onto-guidewire",
+      "evidence": "Capital Insurance Group migrates Guidewire InsuranceSuite onto Guidewire Cloud"
+    },
+    {
+      "company": "Texas Mutual Insurance",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://www.guidewire.com/about-us/news-and-events/press-releases/20141111/texas-mutual-insurance-company-selects-guidewire",
+      "evidence": "Texas Mutual Insurance Company Selects Guidewire"
+    },
+    {
+      "company": "Shelter Insurance",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://www.guidewire.com/about/press-center/press-releases/20241209/shelter-insurance-selects-guidewire-to-transform-business-operations",
+      "evidence": "Shelter Insurance Selects Guidewire to Transform Business Operations"
+    },
+    {
+      "company": "Mutual of Enumclaw",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://guidewire.com/about-us/news-and-events/press-releases/20180322/mutual-enumclaw-insurance-selects-guidewire",
+      "evidence": "Mutual of Enumclaw Insurance Selects Guidewire"
+    },
+    {
+      "company": "Mountain West Farm Bureau",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://www.guidewire.com/about-us/news-and-events/press-releases/20210628/mountain-west-farm-bureau-selects-guidewire-cloud-for-business-growth",
+      "evidence": "Mountain West Farm Bureau Selects Guidewire Cloud"
+    },
+    {
+      "company": "Vermont Mutual Insurance Group",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://guidewire.com/about-us/news-and-events/press-releases/20170627/vermont-mutual-insurance-group-selects-guidewire",
+      "evidence": "Vermont Mutual Insurance Group Selects Guidewire"
+    },
+    {
+      "company": "CopperPoint Insurance",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://guidewire.com/about-us/news-and-events/press-releases/20240208/copperpoint-insurance-companies-implements-guidewire-cloud-for-business",
+      "evidence": "CopperPoint Insurance Companies Implements Guidewire Cloud"
+    },
+    {
+      "company": "Texas Windstorm Insurance Association",
+      "country": "United States",
+      "evidence_status": "confirmed",
+      "evidence_url": "https://www.businesswire.com/news/home/20250818393202/en/Texas-Windstorm-Deploys-Guidewire-InsuranceSuite-on-Guidewire-Cloud-Platform",
+      "evidence": "Texas Windstorm Deploys Guidewire InsuranceSuite on Guidewire Cloud Platform"
+    },
+    {
+      "company": "Ascot U.S.",
+      "country": "United States",
+      "evidence_status": "guess",
+      "evidence_url": "https://www.streetinsider.com/entities/AM+Best+Company/gwre",
+      "evidence": "Ascot U.S. Implements Guidewire to Transform Claims IT Operations (Jul 14, 2025)"
+    }
+  ],
+  "must_exclude": [
+    {
+      "company": "Gore Mutual",
+      "why": "Canadian carrier"
+    },
+    {
+      "company": "Co-operators",
+      "why": "Canadian carrier"
+    },
+    {
+      "company": "HDI Global",
+      "why": "German carrier"
+    },
+    {
+      "company": "Guidewire",
+      "why": "The vendor itself"
+    }
+  ]
+}
