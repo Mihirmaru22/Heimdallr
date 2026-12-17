@@ -399,14 +399,16 @@ export class GlobeScene {
     // A real moon face: grey highlands, dark seas and craters, painted once on a canvas (see moonSurface).
     const surface = moonSurface();
     this.moonMat = new THREE.MeshStandardMaterial({ map: surface, bumpMap: surface, bumpScale: 1.2, roughness: 1, metalness: 0,
-      emissive: 0x161a22, emissiveIntensity: 0.35 });
+      // Earthshine: the surface itself glows faintly, so the unlit side still reads as a grey moon with its seas
+      // (never a black hole in the sky), and the sunlit share stands out clearly brighter.
+      emissive: 0x8a93a3, emissiveMap: surface, emissiveIntensity: 0.38 });
     this.moonBody = new THREE.Mesh(new THREE.SphereGeometry(0.17, 96, 64), this.moonMat);
     // Turn the face with the seas toward the camera, as the real moon always shows us the same side.
     this.moonBody.rotation.set(0.1, -Math.PI / 2, 0);
     this.moonHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xdfe6f0, transparent: true,
       opacity: 0.3, depthWrite: false, blending: THREE.AdditiveBlending }));
     this.moonHalo.scale.setScalar(0.5);
-    this.moonSun = new THREE.DirectionalLight(0xfff6ea, 3.2);
+    this.moonSun = new THREE.DirectionalLight(0xfff6ea, 4.2);
     this.moonSun.target = this.moonBody;
     this.moon.add(this.moonHalo, this.moonBody, this.moonSun);
     this.scene.add(this.moon);
@@ -744,7 +746,7 @@ export class GlobeScene {
       el.style.opacity = show ? String(opacity) : "0";
     };
     // Under the moon, clear of its disc.
-    if (this.moon.visible) put(this.moonLabel, this.moonBody.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, -0.24, 0)), true, this.moonUsed ? 1 : 0.6);
+    if (this.moon.visible) put(this.moonLabel, this.moonBody.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, -0.24, 0)), true, this.moonUsed ? 1 : 0.9);
     for (const sat of this.satellites.values()) {
       const wp = sat.node.getWorldPosition(new THREE.Vector3());
       const behind = wp.clone().normalize().dot(camDir) < -0.2 && wp.length() < 2;
@@ -820,9 +822,9 @@ export class GlobeScene {
     const side = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), toCam).normalize();
     this.moonSun.position.copy(toCam.multiplyScalar(Math.cos(phi)).add(side.multiplyScalar(Math.sin(phi)))).multiplyScalar(3);
     this.moonFlash = Math.max(0, this.moonFlash - dt * 1.2);
-    this.moonMat.emissiveIntensity = 0.35 + this.moonFlash * 1.6;
+    this.moonMat.emissiveIntensity = 0.38 + this.moonFlash * 1.6;
     this.moon.position.set(this.moonBase.x, this.moonBase.y + Math.sin(t * 0.35) * 0.02, this.moonBase.z);
-    this.moonHalo.material.opacity = (this.moonUsed ? 0.06 + 0.1 * this.moonPhase : 0.03) + this.moonFlash * 0.4;
+    this.moonHalo.material.opacity = (this.moonUsed ? 0.08 + 0.1 * this.moonPhase : 0.06) + this.moonFlash * 0.4;
     this.moonHalo.scale.setScalar(0.5 * (1 + this.moonFlash * 0.2));
     this.vaultFlash = Math.max(0, this.vaultFlash - dt * 1.4);
     this.vault.scale.setScalar(1 + this.vaultFlash * 0.6);
