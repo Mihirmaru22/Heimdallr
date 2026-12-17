@@ -123,6 +123,20 @@ def score(job_ids: list[str], key_path: str | None) -> None:
                 print(f"{n} ({j[:8]}): {c[n]}")
 
 
+def run_diff(job_a: str, job_b: str, key_path: str | None) -> None:
+    """Where two runs of one question parted: shared pages, judge models, and per answer-key company."""
+    import uuid
+
+    from app.services.rundiff import diff_jobs
+    from app.services.scorecard import load_key
+
+    with session_scope(bypass=True) as db:
+        rows = diff_jobs(db, uuid.UUID(job_a), uuid.UUID(job_b), load_key(key_path))
+    print(f"run A {job_a[:8]}  vs  run B {job_b[:8]}")
+    for name, value in rows:
+        print(f"  {name:34} {value}")
+
+
 def candidates(job_id: str, key_path: str) -> None:
     """For every company in the answer key: did any source name it, was its country known, and who named it.
     Read from the finished job; no search or model call is made."""
@@ -1351,6 +1365,10 @@ def main() -> None:
     p = sub.add_parser("score", help="print the scorecard of one or more jobs side by side")
     p.add_argument("job_ids", nargs="+")
     p.add_argument("--key", help="answer key JSON: must_include / must_exclude companies")
+    p = sub.add_parser("run-diff", help="where two runs of one question parted, per answer-key company")
+    p.add_argument("job_a")
+    p.add_argument("job_b")
+    p.add_argument("--key", help="answer key JSON")
     p = sub.add_parser("candidates", help="for each answer-key company: did a source name it, with its country")
     p.add_argument("job_id")
     p.add_argument("--key", required=True)
@@ -1565,6 +1583,8 @@ def main() -> None:
         return job_report(args.job_id)
     if args.cmd == "score":
         return score(args.job_ids, args.key)
+    if args.cmd == "run-diff":
+        return run_diff(args.job_a, args.job_b, args.key)
     if args.cmd == "sec-check":
         return sec_check(args.product, args.aliases)
     if args.cmd == "candidates":
