@@ -64,7 +64,9 @@ def llm(cmd: str) -> None:
     async def run() -> None:
         router = OpenRouter()
         try:
-            if cmd == "llm-status":
+            if cmd == "llm-google-check":
+                await google_check(router)
+            elif cmd == "llm-status":
                 print(json.dumps(await router.status(), indent=2))
             else:
                 reply = await router.chat([{"role": "user", "content": "Reply with the single word: ready"}],
@@ -78,6 +80,37 @@ def llm(cmd: str) -> None:
             await router.aclose()
 
     asyncio.run(run())
+
+
+async def google_check(router) -> None:
+    """Which Google AI Studio models this key can call, which ones the app will use, and one tiny call to each."""
+    from app.config import get_settings
+    from app.llm.google import GoogleUnavailable, allowed, limits_for
+    from app.llm.openrouter import MIN_TOKENS
+
+    s = get_settings()
+    google = await router._google()
+    if google is None:
+        sys.exit("No Google AI Studio key: set WEBDATA_GOOGLE_AI_API_KEY in backend/.env")
+    available = await google.list_models()
+    print("Models this key can call:", ", ".join(m for m in available if m.startswith(("gemma-", "gemini-"))))
+    for m in s.google_models:
+        why = ("not offered to this key" if m not in available else
+               "not allowed (a Gemini model needs WEBDATA_GOOGLE_ALLOW_GEMINI=true on a project with billing off)"
+               if not allowed(m, s.google_allow_gemini) else "no known free-tier limits" if not limits_for(m)
+               else "")
+        print(f"  {m}: {'will be used' if not why else 'skipped, ' + why}")
+    for m in google.models:
+        google.models, keep = [m], google.models
+        try:
+            text, model, *_ = await google.chat([{"role": "user", "content": "Reply with the single word: ready"}],
+                                                json_mode=False, max_tokens=MIN_TOKENS, temperature=0.0, avoid=None,
+                                                step="other", scope="", count_step=lambda *a: None)
+            print(f"  {model} answered: {text.strip()[:40]!r} ({google.state.used_today(m)} used today)")
+        except GoogleUnavailable as exc:
+            print(f"  {m}: no answer ({exc})")
+        finally:
+            google.models = keep
 
 
 def job_report(job_id: str) -> None:
@@ -121,6 +154,20 @@ def score(job_ids: list[str], key_path: str | None) -> None:
         for j, c in zip(job_ids, cards, strict=True):
             if n in c:
                 print(f"{n} ({j[:8]}): {c[n]}")
+
+
+def run_diff(job_a: str, job_b: str, key_path: str | None) -> None:
+    """Where two runs of one question parted: shared pages, judge models, and per answer-key company."""
+    import uuid
+
+    from app.services.rundiff import diff_jobs
+    from app.services.scorecard import load_key
+
+    with session_scope(bypass=True) as db:
+        rows = diff_jobs(db, uuid.UUID(job_a), uuid.UUID(job_b), load_key(key_path))
+    print(f"run A {job_a[:8]}  vs  run B {job_b[:8]}")
+    for name, value in rows:
+        print(f"  {name:34} {value}")
 
 
 def candidates(job_id: str, key_path: str) -> None:
@@ -1346,11 +1393,16 @@ def main() -> None:
     sub.add_parser("llm-status", help="show the OpenRouter key's free allowance, today's use and the free models")
     sub.add_parser("llm-test", help="send one tiny request to the best free model")
     sub.add_parser("llm-enable", help="switch model use back on after the cost guard switched it off")
+    sub.add_parser("llm-google-check", help="list the Google AI Studio models this key can use; one tiny call each")
     p = sub.add_parser("job-report", help="print a job's plan, warnings and what each source reported")
     p.add_argument("job_id")
     p = sub.add_parser("score", help="print the scorecard of one or more jobs side by side")
     p.add_argument("job_ids", nargs="+")
     p.add_argument("--key", help="answer key JSON: must_include / must_exclude companies")
+    p = sub.add_parser("run-diff", help="where two runs of one question parted, per answer-key company")
+    p.add_argument("job_a")
+    p.add_argument("job_b")
+    p.add_argument("--key", help="answer key JSON")
     p = sub.add_parser("candidates", help="for each answer-key company: did a source name it, with its country")
     p.add_argument("job_id")
     p.add_argument("--key", required=True)
@@ -1565,6 +1617,8 @@ def main() -> None:
         return job_report(args.job_id)
     if args.cmd == "score":
         return score(args.job_ids, args.key)
+    if args.cmd == "run-diff":
+        return run_diff(args.job_a, args.job_b, args.key)
     if args.cmd == "sec-check":
         return sec_check(args.product, args.aliases)
     if args.cmd == "candidates":

@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     celery_eager: bool = False  # run tasks inline (tests, single-process demo)
 
     # Crawler identity and politeness
-    user_agent: str = "WebDataAI/0.1 (+http://localhost/crawler-info; contact: admin@example.invalid)"
+    user_agent: str = "Heimdallr/0.1 (+http://localhost/crawler-info; contact: admin@example.invalid)"
     # Sent only to hosts that answer the crawler's own User-Agent with 403 (CDN bot walls refuse every bot name,
     # even on pages robots.txt allows); robots.txt is still read and obeyed under user_agent's name. Empty = off.
     fallback_user_agent: str = (
@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     # prices are ever used; see app/llm/openrouter.py. Optional preferred model ids, best first.
     openrouter_api_key: SecretStr = SecretStr("")
     llm_preferred_models: list[str] = Field(default_factory=list)
+    # Google AI Studio (app/llm/google.py), tried before OpenRouter when a key is set. Gemma models are free on
+    # every tier; Gemini models only on a project with billing off, so they also need google_allow_gemini.
+    google_ai_api_key: SecretStr = SecretStr("")
+    google_models: list[str] = Field(default_factory=lambda: ["gemma-4-31b-it", "gemma-4-26b-a4b-it"])
+    google_allow_gemini: bool = False
 
     # Job limits (org overrides can only lower these)
     max_pages_per_job: int = 2000
