@@ -266,7 +266,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
   return (
     <section className="rs" aria-label="Live research">
       <div className="rs-stage force-dark">
-      <LazyGlobe signals={signals} focus={focus} framed moon={moon} className="rs-globe" />
+      <LazyGlobe signals={signals} focus={focus} framed moon={moon} finished={!moving} className="rs-globe" />
       <div className="rs-scrim" aria-hidden />
       <div className="rs-stage-grid">
       <header className="rs-top">

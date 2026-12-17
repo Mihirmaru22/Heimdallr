@@ -415,6 +415,14 @@ button:hover:not(:disabled) .ico-go, .btn:hover .ico-go { transform: translateX(
 .globe-label span, .globe-label b { position: relative; }
 .globe-label.sat { margin: -26px 0 0 10px; color: #9cc7ff; }
 .globe-label.sat::before { content: ""; position: absolute; left: -10px; top: 50%; width: 8px; height: 1px; background: currentColor; opacity: .6; }
+/* Letterbox bars for the globe's close-up shots (run page): they slide in from the top and bottom edges. */
+.globe-bars { position: absolute; inset: 0; pointer-events: none; }
+.globe-bars::before, .globe-bars::after { content: ""; position: absolute; left: 0; right: 0; height: 0; background: #000;
+  transition: height .9s cubic-bezier(.65, 0, .35, 1); }
+.globe-bars::before { top: 0; }
+.globe-bars::after { bottom: 0; }
+.globe-bars.on::before, .globe-bars.on::after { height: 6.5%; }
+@media (prefers-reduced-motion: reduce) { .globe-bars { display: none; } }
 .globe-label.moon { margin: 0 0 0 -90px; width: 180px; text-align: center; white-space: normal; color: #f3e6d2; display: grid; gap: 1px; }
 .globe-label.moon b { font-family: var(--f-display); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; }
 .globe-label.moon span { color: #cdbfa9; }

@@ -211,6 +211,25 @@ export class GlobeScene {
   private drag = { on: false, x: 0, y: 0, vx: 0, vy: 0, rx: 0.35, ry: 0 };
   private cleanup: (() => void)[] = [];
   private tmp = new THREE.Vector3();
+  // Cinematography (run page only): a director picks a shot from what the research is doing and the camera
+  // glides between shots on springs. Opening: a high, wide crane down onto the earth. Searching: a wide,
+  // slow lateral orbit that keeps the satellites in frame. Reading: a closer tracking shot with a faint
+  // hand-held sway. A kept site: a quick push-in with a tighter lens, a slight dutch tilt and letterbox bars.
+  // Brahman answering: the camera swings toward the moon. A finished run: a slow, wide closing orbit.
+  // The globe's centre stays on the same spot of the screen throughout, so the cards never cover it.
+  private cine = false;
+  private finished = false;
+  private shot: Shot = "establish";
+  private shotUntil = 0;
+  private lastHero = -99;
+  private lastMoonShot = -99;
+  private lastSearchAt = -99;
+  private lastReadAt = -99;
+  private heroSide = 1;
+  private cam = { yaw: 0.6, pitch: 0.5, roll: 0, fov: 38, zoom: 1.7 };
+  private camVel = { yaw: 0, pitch: 0, roll: 0, fov: 0, zoom: 0 };
+  private bars: HTMLDivElement | null = null;
+  private euler = new THREE.Euler(0, 0, 0, "YXZ");
 
   constructor(host: HTMLElement, opts: { demo?: boolean; labels?: boolean; horizon?: number; framed?: boolean } = {}) {
     this.host = host;
@@ -423,6 +442,14 @@ export class GlobeScene {
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
 
+    this.cine = this.framed && this.horizon == null && !this.demo && !this.reduced;
+    if (this.cine) {
+      this.bars = document.createElement("div");
+      this.bars.className = "globe-bars";
+      this.bars.setAttribute("aria-hidden", "true");
+      host.appendChild(this.bars);
+    }
+
     this.bindEvents();
     this.resize();
     if (this.demo) this.seedDemo();
@@ -453,6 +480,11 @@ export class GlobeScene {
     this.replaceSites();
     this.paintDots();
     this.render();
+  }
+
+  // A finished run (not a replay) gets the slow closing orbit instead of the working shots.
+  setFinished(done: boolean) {
+    this.finished = done;
   }
 
   // Brahman's tally for this run: the lit share of the moon is proven / (proven + unconfirmed).
@@ -509,6 +541,7 @@ export class GlobeScene {
     const fx = animate && !this.reduced;
     if (sig.source === BRAHMAN) { this.feedMoon(sig, fx); return; }
     if (sig.kind === "search") {
+      if (fx) this.lastSearchAt = this.uniforms.uTime.value;
       if (fx) this.uniforms.uPulse.value = this.uniforms.uTime.value;
       const sat = sig.source ? this.satellite(sig.source) : null;
       if (sat && fx) {
@@ -533,10 +566,19 @@ export class GlobeScene {
     const local = this.dotLocal(s.dot);
     // No target countries: swing round to each hit. A kept site always wins; reads at most every 1.6 s.
     const t = this.uniforms.uTime.value;
+    if (sig.kind === "read") this.lastReadAt = t;
     if (sig.kind === "kept" && this.horizon == null) {
       this.aim = this.rotationFacing(local);
       this.aimAt = t;
       this.punchUntil = t + 2.6;
+      // The full hero shot at most every 7 s, so a burst of keeps doesn't turn into a strobe.
+      if (this.cine && t - this.lastHero > 7) {
+        this.shot = "hero";
+        this.shotUntil = t + 3.2;
+        this.lastHero = t;
+        this.heroSide = -this.heroSide;
+        this.punchUntil = t + 3.2;
+      }
     } else if (!this.focus.size && t > this.punchUntil && t - this.aimAt > 1.6) {
       this.aim = this.rotationFacing(local);
       this.aimAt = t;
@@ -568,6 +610,12 @@ export class GlobeScene {
   // with every detail already proven.
   private feedMoon(sig: GlobeSignal, fx: boolean) {
     if (fx) this.moonFlash = 1;
+    const t = this.uniforms.uTime.value;
+    if (fx && this.cine && this.moon.visible && t - this.lastMoonShot > 12 && t > this.shotUntil) {
+      this.shot = "moon";
+      this.shotUntil = t + 2.8;
+      this.lastMoonShot = t;
+    }
     const state = STATE_OF[sig.kind];
     if (!sig.site || !state) return;
     const s = this.light(sig.site, state, fx);
@@ -600,6 +648,7 @@ export class GlobeScene {
     this.renderer.dispose();
     this.renderer.domElement.remove();
     this.labelsLayer.remove();
+    this.bars?.remove();
   }
 
   // --- building blocks ------------------------------------------------------------------------------
@@ -781,14 +830,18 @@ export class GlobeScene {
       this.punchUntil = 0;
       if (this.focusAim) this.aim = this.focusAim;
     }
-    const zoomTo = punching ? Math.min(this.zoom, 0.5) : this.zoom;
+    // The cinematic hero shot narrows the lens as well, so it moves in less far than the plain push-in.
+    const zoomTo = punching ? Math.min(this.zoom, this.cine ? 0.64 : 0.5) : this.zoom;
     this.zoomNow += (zoomTo - this.zoomNow) * (1 - Math.exp(-dt * (punching ? 2.2 : 1.3)));
     const close = Math.max(0, Math.min(1, (1 - this.zoomNow) / 0.5));
     this.coastMat.opacity = 0.2 + 0.3 * close;
     this.borderMat.opacity = 0.1 + 0.35 * close;
-    const dist = this.distance * this.zoomNow * (1.45 - 0.45 * e);
-    this.camera.position.set(0, 0.25 * this.zoomNow, dist);
-    this.camera.lookAt(0, 0.08 * this.zoomNow, 0);
+    if (this.cine) this.direct(t, dt);
+    else {
+      const dist = this.distance * this.zoomNow * (1.45 - 0.45 * e);
+      this.camera.position.set(0, 0.25 * this.zoomNow, dist);
+      this.camera.lookAt(0, 0.08 * this.zoomNow, 0);
+    }
     if (!this.drag.on) {
       if (this.aim && t > this.userUntil) {
         const k = 1 - Math.exp(-dt * (punching ? 3.4 : this.focus.size ? 1.8 : 3.4));
@@ -882,6 +935,48 @@ export class GlobeScene {
     this.render();
     this.schedule();
   };
+
+  // The director: choose the shot, ease the camera toward it, and place the camera.
+  private direct(t: number, dt: number) {
+    if (t > this.shotUntil && (this.shot === "hero" || this.shot === "moon")) this.shot = "track";
+    if (this.shot !== "hero" && this.shot !== "moon") {
+      this.shot = t < 4.5 && !this.finished ? "establish"
+        : this.finished ? "finale"
+        : t - this.lastReadAt < 5 ? "track"
+        : t - this.lastSearchAt < 8 ? "survey"
+        : "track";
+    }
+    // Hand-held sway: a few slow, unrelated sines, felt more than seen.
+    const sway = this.shot === "finale" || this.shot === "establish" ? 0 : 1;
+    const hy = sway * (0.004 * Math.sin(t * 0.83) + 0.0025 * Math.sin(t * 1.91 + 1.3));
+    const hp = sway * (0.003 * Math.sin(t * 0.67 + 2.1) + 0.002 * Math.sin(t * 1.53));
+    let to: { yaw: number; pitch: number; roll: number; fov: number; zoom: number };
+    let ease = 2.2; // seconds to settle
+    switch (this.shot) {
+      case "establish": to = { yaw: 0.05, pitch: 0.08, roll: 0, fov: 32, zoom: 1 }; ease = 1.6; break;
+      case "survey": to = { yaw: 0.16 * Math.sin(t * 0.07), pitch: 0.14, roll: 0, fov: 33, zoom: 1.1 }; ease = 2.6; break;
+      case "hero": to = { yaw: this.heroSide * 0.13, pitch: -0.04, roll: this.heroSide * 0.035, fov: 29, zoom: 1.05 }; ease = 0.55; break;
+      case "moon": to = { yaw: -0.13, pitch: -0.02, roll: -0.012, fov: 31, zoom: 1.12 }; ease = 0.8; break;
+      case "finale": to = { yaw: 0.22 * Math.sin(t * 0.045), pitch: 0.16 + 0.06 * Math.sin(t * 0.031), roll: 0, fov: 33, zoom: 1.06 }; ease = 3; break;
+      default: to = { yaw: 0.08 * Math.sin(t * 0.09 + 1), pitch: 0.04, roll: 0.006 * Math.sin(t * 0.29), fov: 31, zoom: 0.96 }; ease = 2.2;
+    }
+    for (const k of ["yaw", "pitch", "roll", "fov", "zoom"] as const) {
+      const [x, v] = smoothDamp(this.cam[k], to[k], this.camVel[k], ease, dt);
+      this.cam[k] = x;
+      this.camVel[k] = v;
+    }
+    const z = this.zoomNow * this.cam.zoom;
+    const look = this.tmp.set(0, 0.08 * this.zoomNow, 0);
+    this.euler.set(-(this.cam.pitch + hp), this.cam.yaw + hy, 0);
+    this.camera.position.set(0, 0.25 * this.zoomNow - look.y, this.distance * z).applyEuler(this.euler).add(look);
+    this.camera.lookAt(look);
+    this.camera.rotateZ(this.cam.roll);
+    if (Math.abs(this.camera.fov - this.cam.fov) > 0.001) {
+      this.camera.fov = this.cam.fov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.bars?.classList.toggle("on", this.shot === "hero" || this.shot === "moon");
+  }
 
   // Frames slower than ~45 fps for two seconds drop the bloom, then the pixel ratio.
   private adapt(ms: number) {
@@ -1063,4 +1158,18 @@ function glowTexture(): THREE.CanvasTexture {
   g.fillStyle = grad;
   g.fillRect(0, 0, 128, 128);
   return new THREE.CanvasTexture(c);
+}
+
+type Shot = "establish" | "survey" | "track" | "hero" | "moon" | "finale";
+
+// A critically damped spring (as in game cameras): eases in and out with no overshoot, and keeps its speed
+// when the target moves mid-flight, so one shot flows into the next without a jolt.
+function smoothDamp(x: number, to: number, v: number, time: number, dt: number): [number, number] {
+  const w = 2 / Math.max(0.0001, time);
+  const k = w * dt;
+  const e = 1 / (1 + k + 0.48 * k * k + 0.235 * k * k * k);
+  const d = x - to;
+  const tmp = (v + w * d) * dt;
+  const nv = (v - w * tmp) * e;
+  return [to + (d + tmp) * e, nv];
 }
