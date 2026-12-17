@@ -4,6 +4,7 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { buildEarth, earthLines, focusDots, siteDot, type Earth } from "./earth";
+import { fineDots } from "./fine";
 
 // The research globe (see DESIGN.md). Everything the worker does lands on it:
 //   search  -> the source's satellite flashes and fires beams at the ground, a scan ring sweeps the globe
@@ -50,6 +51,7 @@ uniform float uBeam;
 uniform float uPulse;
 uniform float uPixel;
 uniform float uHeight;
+uniform float uDotScale;
 varying vec3 vColor;
 varying float vAlpha;
 void main() {
@@ -68,7 +70,7 @@ void main() {
   vColor = aColor + vec3(0.45, 0.65, 1.0) * ring * 0.9 + vec3(0.15) * beam;
   vAlpha = (0.25 + 0.75 * facing) * (0.75 + 0.25 * beam + ring);
   vec4 mv = viewMatrix * world;
-  gl_PointSize = aSize * pop * uPixel * (uHeight / 820.0) * (4.2 / -mv.z) * (1.0 + 0.8 * ring);
+  gl_PointSize = aSize * pop * uDotScale * uPixel * (uHeight / 820.0) * (4.2 / -mv.z) * (1.0 + 0.8 * ring);
   gl_Position = projectionMatrix * mv;
 }`;
 
@@ -171,7 +173,7 @@ export class GlobeScene {
   private camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
   private earthGroup = new THREE.Group();
   private earth: Earth;
-  private uniforms = { uTime: { value: 0 }, uBeam: { value: 0 }, uPulse: { value: -10 }, uPixel: { value: 1 }, uHeight: { value: 800 } };
+  private uniforms = { uTime: { value: 0 }, uBeam: { value: 0 }, uPulse: { value: -10 }, uPixel: { value: 1 }, uHeight: { value: 800 }, uDotScale: { value: 1 } };
   private dotColor: THREE.BufferAttribute;
   private sitePos: THREE.BufferAttribute;
   private siteColor: THREE.BufferAttribute;
@@ -182,6 +184,12 @@ export class GlobeScene {
   private pillarGeo: THREE.BufferGeometry;
   private pillars = 0;
   private sites = new Map<string, { i: number; state: SiteState; dot: number }>();
+  // Small target countries get a finer grid of dots (see fine.ts). Their indexes follow the globe's own, so a
+  // site can sit on one like on any other dot.
+  private fine: Float32Array | null = null;
+  private fineGen = 0;
+  private finePts: THREE.Points | null = null;
+  private dotSize!: THREE.BufferAttribute;
   private arcs: Arc[] = [];
   private headPos: THREE.BufferAttribute;
   private headColor: THREE.BufferAttribute;
@@ -222,6 +230,7 @@ export class GlobeScene {
   private aimAt = -10;
   private zoom = 1;
   private zoomNow = 1;
+  private lens = 1; // < 1 narrows the field of view for very small target countries
   private userUntil = 0;
   // A kept site pulls the camera in close for a moment, then it eases back out (to the target countries
   // when the run has them).
@@ -351,7 +360,8 @@ export class GlobeScene {
     const dotSize = new Float32Array(n);
     for (let i = 0; i < n; i++) dotSize[i] = this.earth.country[i] >= 0 ? 2.2 : 0.65;
     dotGeo.setAttribute("aColor", this.dotColor);
-    dotGeo.setAttribute("aSize", new THREE.BufferAttribute(dotSize, 1));
+    this.dotSize = new THREE.BufferAttribute(dotSize, 1);
+    dotGeo.setAttribute("aSize", this.dotSize);
     dotGeo.setAttribute("aBorn", new THREE.BufferAttribute(new Float32Array(n).fill(-1), 1));
     this.earthGroup.add(new THREE.Points(dotGeo, pointMat()));
     this.paintDots();
@@ -532,12 +542,19 @@ export class GlobeScene {
       const angles = this.focusList.map((i) => this.dotLocal(i).angleTo(c)).sort((a, b) => a - b);
       spread = angles[Math.floor(angles.length * 0.9)] ?? 0;
       this.aim = this.focusAim = this.rotationFacing(c);
-      this.zoom = Math.max(0.6, Math.min(1, 0.5 + spread * 1.2));
+      // Small countries (the UK, most of Europe) get a close shot that fills the view; big ones stay wide.
+      const want = 0.13 + spread * 2.4;
+      this.zoom = Math.max(0.27, Math.min(1, want));
+      // Tiny countries (the Netherlands, Switzerland, Belgium) would need the camera inside the globe; a longer
+      // lens brings them the rest of the way.
+      this.lens = Math.max(0.45, Math.min(1, want / 0.27));
       this.drag.vx = this.drag.vy = 0;
     } else {
       this.aim = this.focusAim = null;
       this.zoom = 1;
+      this.lens = 1;
     }
+    this.setFine(alpha2);
     this.replaceSites();
     this.paintDots();
     this.render();
@@ -546,6 +563,39 @@ export class GlobeScene {
   // A finished run (not a replay) gets the slow closing orbit instead of the working shots.
   setFinished(done: boolean) {
     this.finished = done;
+  }
+
+  // Swap the fine grid for the current target countries: built in the background only when the shot is
+  // close, while the coarse dots of those countries step aside.
+  private setFine(alpha2: string[]) {
+    const gen = ++this.fineGen;
+    if (this.finePts) { this.earthGroup.remove(this.finePts); this.finePts.geometry.dispose(); this.finePts = null; }
+    this.fine = null;
+    const sizes = this.dotSize.array as Float32Array;
+    for (let i = 0; i < sizes.length; i++) sizes[i] = this.earth.country[i] >= 0 ? 2.2 : 0.65;
+    this.dotSize.needsUpdate = true;
+    if (!this.focus.size || this.zoom >= 0.7 || this.horizon != null || this.demo) return;
+    const density = (this.earth.country.length / (this.zoom * this.zoom * this.lens * this.lens)) * 1.1;
+    fineDots(alpha2, density).then((pts) => {
+      if (gen !== this.fineGen || !pts.length) return;
+      this.fine = pts;
+      const n = pts.length / 3;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(pts, 3));
+      const col = new Float32Array(n * 3), size = new Float32Array(n).fill(1.7);
+      const c = new THREE.Color(STAGE.focus);
+      for (let i = 0; i < n; i++) col.set([c.r, c.g, c.b], i * 3);
+      g.setAttribute("aColor", new THREE.BufferAttribute(col, 3));
+      g.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+      g.setAttribute("aBorn", new THREE.BufferAttribute(new Float32Array(n).fill(-1), 1));
+      this.finePts = new THREE.Points(g, new THREE.ShaderMaterial({ vertexShader: POINT_VERT, fragmentShader: POINT_FRAG,
+        uniforms: this.uniforms, transparent: true, depthWrite: false }));
+      this.earthGroup.add(this.finePts);
+      for (const i of this.focus) sizes[i] = 0;
+      this.dotSize.needsUpdate = true;
+      this.replaceSites();
+      if (!this.frame && this.composer) this.render();
+    }).catch(() => {});
   }
 
   // Brahman's tally for this run: the lit share of the moon is proven / (proven + unconfirmed).
@@ -581,7 +631,7 @@ export class GlobeScene {
   private replaceSites() {
     this.pillars = 0;
     for (const [site, s] of this.sites) {
-      s.dot = siteDot(this.earth, site, this.focusList);
+      s.dot = this.pickDot(site);
       const p = this.dotLocal(s.dot).multiplyScalar(1.012);
       this.sitePos.setXYZ(s.i, p.x, p.y, p.z);
       if (s.state === "kept") this.pillar(site, s.dot);
@@ -732,6 +782,11 @@ export class GlobeScene {
   }
 
   private dotLocal(dot: number) {
+    const coarse = this.earth.country.length;
+    if (dot >= coarse && this.fine) {
+      const k = (dot - coarse) * 3;
+      return new THREE.Vector3(this.fine[k], this.fine[k + 1], this.fine[k + 2]);
+    }
     const p = this.earth.positions;
     return new THREE.Vector3(p[dot * 3], p[dot * 3 + 1], p[dot * 3 + 2]);
   }
@@ -739,14 +794,21 @@ export class GlobeScene {
     return this.earthGroup.localToWorld(this.dotLocal(dot).multiplyScalar(1.01));
   }
   private siteLocal(site: string) {
-    return this.dotLocal(siteDot(this.earth, site, this.focusList));
+    return this.dotLocal(this.pickDot(site));
+  }
+  // Where a site sits: as siteDot, but inside a small target country on its fine grid, so sites spread across
+  // the country instead of stacking on its few coarse dots.
+  private pickDot(site: string) {
+    const d = siteDot(this.earth, site, this.focusList);
+    if (!this.fine || !this.fine.length || !this.focus.has(d)) return d;
+    return this.earth.country.length + Math.floor(hashOf(site + "#fine") * (this.fine.length / 3));
   }
 
   private light(site: string, state: SiteState, fx: boolean) {
     let s = this.sites.get(site);
     if (!s) {
       if (this.sites.size >= MAX_SITES) return null;
-      const dot = siteDot(this.earth, site, this.focusList);
+      const dot = this.pickDot(site);
       s = { i: this.sites.size, state, dot };
       this.sites.set(site, s);
       const p = this.dotLocal(dot).multiplyScalar(1.012);
@@ -898,9 +960,11 @@ export class GlobeScene {
       if (this.focusAim) this.aim = this.focusAim;
     }
     // The cinematic hero shot narrows the lens as well, so it moves in less far than the plain push-in.
-    const zoomTo = punching ? Math.min(this.zoom, this.cine ? 0.64 : 0.5) : this.zoom;
+    const zoomTo = punching ? Math.min(this.zoom * 0.82, this.cine ? 0.64 : 0.5) : this.zoom;
     this.zoomNow += (zoomTo - this.zoomNow) * (1 - Math.exp(-dt * (punching ? 2.2 : 1.3)));
     const close = Math.max(0, Math.min(1, (1 - this.zoomNow) / 0.5));
+    // Dots are sized for the wide shot; up close they'd grow into blobs, so they shrink as the camera moves in.
+    this.uniforms.uDotScale.value = Math.max(0.42, Math.min(1, this.zoomNow * 1.15));
     this.coastMat.opacity = 0.2 + 0.3 * close;
     this.borderMat.opacity = 0.1 + 0.35 * close;
     if (this.cine) this.direct(t, dt);
@@ -908,6 +972,7 @@ export class GlobeScene {
       const dist = this.distance * this.zoomNow * (1.45 - 0.45 * e);
       this.camera.position.set(0, 0.25 * this.zoomNow, dist);
       this.camera.lookAt(0, 0.08 * this.zoomNow, 0);
+      if (Math.abs(this.camera.fov - 32 * this.lens) > 0.001) { this.camera.fov = 32 * this.lens; this.camera.updateProjectionMatrix(); }
     }
     if (!this.drag.on) {
       if (this.aim && t > this.userUntil) {
@@ -1039,13 +1104,22 @@ export class GlobeScene {
       this.camVel[k] = v;
     }
     const z = this.zoomNow * this.cam.zoom;
-    const look = this.tmp.set(0, 0.08 * this.zoomNow, 0);
-    this.euler.set(-(this.cam.pitch + hp), this.cam.yaw + hy, 0);
-    this.camera.position.set(0, 0.25 * this.zoomNow - look.y, this.distance * z).applyEuler(this.euler).add(look);
+    const reach = Math.pow(Math.min(1, this.zoomNow), 1.5);
+    // The camera sits a little above the target and looks slightly down; up close that would push a small
+    // country to the bottom edge, so the lift shrinks with the zoom too.
+    // Close up, the stage's offset puts the target low on the screen; aiming a touch below the globe's centre
+    // lifts it back into the open area between the cards.
+    const lift = 0.07 * this.distance * z * (1 - reach);
+    const look = this.tmp.set(0, 0.08 * this.zoomNow * reach - lift, 0);
+    // Orbiting moves the point under the camera across the globe; up close (a small country) the view is only
+    // a few degrees wide, so the orbit shrinks with the zoom or the country would slide out of frame.
+    this.euler.set(-(this.cam.pitch + hp) * reach, (this.cam.yaw + hy) * reach, 0);
+    this.camera.position.set(0, 0.25 * this.zoomNow * reach - look.y, this.distance * z).applyEuler(this.euler).add(look);
     this.camera.lookAt(look);
     this.camera.rotateZ(this.cam.roll);
-    if (Math.abs(this.camera.fov - this.cam.fov) > 0.001) {
-      this.camera.fov = this.cam.fov;
+    const fov = this.cam.fov * this.lens;
+    if (Math.abs(this.camera.fov - fov) > 0.001) {
+      this.camera.fov = fov;
       this.camera.updateProjectionMatrix();
     }
     this.bars?.classList.toggle("on", this.shot === "hero" || this.shot === "moon");
