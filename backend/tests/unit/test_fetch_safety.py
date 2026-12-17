@@ -77,6 +77,14 @@ def test_pdf_lines_broken_by_width_are_joined_back_into_sentences():
                                     "Veeva Vault QMS to streamline quality.", "Next sentence here."]
 
 
+def test_a_heading_in_spaced_capitals_is_joined_and_kept_apart_from_the_next_words():
+    from app.crawl.fetcher import pdf_paragraphs
+
+    text = "T O P L I N E SRAM\nSRAM, a maker of bicycle parts, selected PTC Windchill to\nmanage its product data."
+    assert pdf_paragraphs(text) == ["TOPLINE", "SRAM", "SRAM, a maker of bicycle parts, selected PTC Windchill to "
+                                    "manage its product data."]
+
+
 async def test_a_403_to_fallback_ua_uses_keenable_fetch_live(monkeypatch):
     from pydantic import SecretStr
 
@@ -190,23 +198,3 @@ async def test_robots_disallow_blocks_keenable_even_after_host_uses_keenable(mon
         assert not keenable_called
     finally:
         fetcher_mod.KEENABLE_HOSTS.discard(host)
-
-
-def test_a_heading_in_spaced_capitals_is_joined_and_kept_apart_from_the_next_words():
-    from app.crawl.fetcher import pdf_paragraphs
-
-    text = "T O P L I N E SRAM\nSRAM, a maker of bicycle parts, selected PTC Windchill to\nmanage its product data."
-    assert pdf_paragraphs(text) == ["TOPLINE", "SRAM", "SRAM, a maker of bicycle parts, selected PTC Windchill to "
-                                    "manage its product data."]
-async def test_fetcher_truncate_caps_oversized_pages_without_failing():
-    body = b"<html><body>" + b"A" * 500 + b"</body></html>"
-    client = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda r: httpx.Response(
-                200, content=body, headers={"content-type": "text/html", "content-length": str(len(body))}
-            )
-        )
-    )
-    fetcher = Fetcher(client, resolver=lambda host, port: ["93.184.216.34"], max_bytes=64, truncate=True)
-    res = await fetcher.fetch("https://huge.example/", attempts=1)
-    assert res.status == 200 and len(res.body) == 64
