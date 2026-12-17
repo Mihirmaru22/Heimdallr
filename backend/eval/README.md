@@ -14,6 +14,11 @@ The reported comparison is Oct 29 pipeline **8/39** versus measured stages 1–4
 zero wrong rows**. The later Stage 5 and name-filter commits are excluded from this branch. A live re-score needs
 the original source evidence and configured search provider; importing the answer keys alone does not replay it.
 
+Set 2 (2026-12-04): `workday-germany.json` (14 rows) and `guidewire-us.json` (10 rows, 1 guess). Every row has
+an `evidence_url`: a public maker page that names the company with the product, so a miss is a real miss, not a
+doubtful key row. Both were built from the maker's own newsroom only; companies only third parties name are not in
+them yet.
+
 ## Candidate recall (did the right companies reach a list?)
 
 Before any page is read, each expected company must be named by some source, with its country known, or no

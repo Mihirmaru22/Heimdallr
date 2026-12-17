@@ -15,7 +15,7 @@ _SECRET_RE = re.compile(
     r"(\"?\s*[:=]\s*\"?)([^\s\",;&]+)"
 )
 _BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]+")
-_OPENROUTER_RE = re.compile(r"sk-or-[a-z0-9-]{8,}", re.I)
+_OPENROUTER_RE = re.compile(r"sk-or-[a-z0-9-]{8,}|AIza[0-9A-Za-z_-]{30,}", re.I)  # OpenRouter and Google keys
 
 
 def redact(text: str) -> str:
