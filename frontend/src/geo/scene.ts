@@ -19,7 +19,7 @@ import { buildEarth, earthLines, focusDots, siteDot, type Earth } from "./earth"
 
 export interface GlobeSignal { id: number; kind: string; site?: string | null; source?: string | null; at?: string }
 // What Brahman did in this run, counted from the run's own steps.
-export interface MoonState { supplied: number; proven: number; unconfirmed: number }
+export interface MoonState { supplied: number; proven: number; unconfirmed: number; companies?: number | null }
 const BRAHMAN = "brahman";
 
 type SiteState = "seen" | "kept" | "dropped" | "bad";
@@ -113,6 +113,37 @@ void main() {
   gl_FragColor = vec4(uColor, pow(rim, uPower) * uStrength);
 }`;
 
+// Brahman's planet: the same glowing dots as the earth. Dots on the side facing its "sun" are gold (the share
+// of what Brahman supplied this run that the run proved); the rest stay a dim, cool grey-blue, so the whole
+// planet is always visible. Each dot twinkles on its own slow clock, like a database that's alive.
+const BRAHMAN_VERT = /* glsl */ `
+attribute float aSize;
+attribute float aSeed;
+uniform float uTime;
+uniform float uPixel;
+uniform float uHeight;
+uniform vec3 uSun;
+uniform vec3 uCenter;
+uniform float uFlash;
+uniform float uUsed;
+varying vec3 vColor;
+varying float vAlpha;
+void main() {
+  vec4 world = modelMatrix * vec4(position, 1.0);
+  vec3 n = normalize(world.xyz - uCenter);
+  vec3 toCam = normalize(cameraPosition - world.xyz);
+  float facing = clamp(dot(n, toCam), 0.0, 1.0);
+  float lit = smoothstep(-0.08, 0.12, dot(n, uSun)) * uUsed;
+  float tw = 0.75 + 0.25 * sin(uTime * (0.6 + aSeed * 1.7) + aSeed * 40.0);
+  vec3 dim = vec3(0.55, 0.64, 0.80);
+  vec3 gold = vec3(1.0, 0.78, 0.42);
+  vColor = mix(dim, gold, lit) * (0.85 + 0.6 * uFlash);
+  vAlpha = (0.3 + 0.7 * facing) * mix(0.55, 1.0, lit) * tw;
+  vec4 mv = viewMatrix * world;
+  gl_PointSize = aSize * mix(1.0, 1.25, lit) * uPixel * (uHeight / 820.0) * (4.2 / -mv.z);
+  gl_Position = projectionMatrix * mv;
+}`;
+
 interface Arc {
   line: THREE.Line; mat: THREE.LineBasicMaterial; pts: THREE.Vector3[]; t: number; dur: number; tail: number;
   live: boolean; color: THREE.Color; onDone?: () => void;
@@ -163,9 +194,15 @@ export class GlobeScene {
   private vaultFlash = 0;
   private moon: THREE.Group;
   private moonBody: THREE.Mesh;
-  private moonMat: THREE.MeshStandardMaterial;
-  private moonSun: THREE.DirectionalLight;
-  private moonHalo: THREE.Sprite;
+  private moonSpin = new THREE.Group();
+  private moonUni = { uSun: { value: new THREE.Vector3(0, 0, 1) }, uCenter: { value: new THREE.Vector3() }, uFlash: { value: 0 }, uUsed: { value: 0 } };
+  private moonHaloMat!: THREE.ShaderMaterial;
+  private moonRimMat!: THREE.ShaderMaterial;
+  private coolGlow = new THREE.Color(0x9fb4d6);
+  private warmGlow = new THREE.Color(0xffb35c);
+  private moonRadius = 0.34;
+  private moonShrink = 1; // narrow screens draw the planet smaller
+  private moonCompanies: number | null = null;
   private moonLabel: HTMLDivElement;
   private moonFlash = 0;
   private moonPhase = 0.5; // lit fraction shown now, eased toward moonTarget
@@ -211,6 +248,25 @@ export class GlobeScene {
   private drag = { on: false, x: 0, y: 0, vx: 0, vy: 0, rx: 0.35, ry: 0 };
   private cleanup: (() => void)[] = [];
   private tmp = new THREE.Vector3();
+  // Cinematography (run page only): a director picks a shot from what the research is doing and the camera
+  // glides between shots on springs. Opening: a high, wide crane down onto the earth. Searching: a wide,
+  // slow lateral orbit that keeps the satellites in frame. Reading: a closer tracking shot with a faint
+  // hand-held sway. A kept site: a quick push-in with a tighter lens, a slight dutch tilt and letterbox bars.
+  // Brahman answering: the camera swings toward the moon. A finished run: a slow, wide closing orbit.
+  // The globe's centre stays on the same spot of the screen throughout, so the cards never cover it.
+  private cine = false;
+  private finished = false;
+  private shot: Shot = "establish";
+  private shotUntil = 0;
+  private lastHero = -99;
+  private lastMoonShot = -99;
+  private lastSearchAt = -99;
+  private lastReadAt = -99;
+  private heroSide = 1;
+  private cam = { yaw: 0.6, pitch: 0.5, roll: 0, fov: 38, zoom: 1.7 };
+  private camVel = { yaw: 0, pitch: 0, roll: 0, fov: 0, zoom: 0 };
+  private bars: HTMLDivElement | null = null;
+  private euler = new THREE.Euler(0, 0, 0, "YXZ");
 
   constructor(host: HTMLElement, opts: { demo?: boolean; labels?: boolean; horizon?: number; framed?: boolean } = {}) {
     this.host = host;
@@ -392,25 +448,49 @@ export class GlobeScene {
     this.vault.add(vRing, vCore);
     this.scene.add(this.vault);
 
-    // The moon (Brahman). Lit by its own sun, which only touches this one lit material: everything else on
-    // the stage is unlit. The sun's angle sets the phase.
+    // Brahman, our company database, as a second planet drawn like the earth: a ball of glowing dots with a
+    // dark core, a warm atmosphere and a thin ring of smaller dots. It grows with the database.
     this.moon = new THREE.Group();
     this.moon.position.copy(this.moonBase);
-    // A real moon face: grey highlands, dark seas and craters, painted once on a canvas (see moonSurface).
-    const surface = moonSurface();
-    this.moonMat = new THREE.MeshStandardMaterial({ map: surface, bumpMap: surface, bumpScale: 1.2, roughness: 1, metalness: 0,
-      // Earthshine: the surface itself glows faintly, so the unlit side still reads as a grey moon with its seas
-      // (never a black hole in the sky), and the sunlit share stands out clearly brighter.
-      emissive: 0x8a93a3, emissiveMap: surface, emissiveIntensity: 0.38 });
-    this.moonBody = new THREE.Mesh(new THREE.SphereGeometry(0.17, 96, 64), this.moonMat);
-    // Turn the face with the seas toward the camera, as the real moon always shows us the same side.
-    this.moonBody.rotation.set(0.1, -Math.PI / 2, 0);
-    this.moonHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xdfe6f0, transparent: true,
-      opacity: 0.3, depthWrite: false, blending: THREE.AdditiveBlending }));
-    this.moonHalo.scale.setScalar(0.5);
-    this.moonSun = new THREE.DirectionalLight(0xfff6ea, 4.2);
-    this.moonSun.target = this.moonBody;
-    this.moon.add(this.moonHalo, this.moonBody, this.moonSun);
+    this.moonBody = new THREE.Mesh(new THREE.SphereGeometry(0.985, 48, 32), new THREE.MeshBasicMaterial({ color: STAGE.core }));
+    const N = 2600, RING = 1800;
+    const pos = new Float32Array((N + RING) * 3), size = new Float32Array(N + RING), seed = new Float32Array(N + RING);
+    const golden = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < N; i++) {
+      const y = 1 - (2 * (i + 0.5)) / N, r = Math.sqrt(1 - y * y), a = i * golden;
+      pos.set([Math.cos(a) * r, y, Math.sin(a) * r], i * 3);
+      size[i] = 2.1;
+      seed[i] = hashOf("b" + i);
+    }
+    for (let j = 0; j < RING; j++) {
+      const a = hashOf("ra" + j) * Math.PI * 2, rr = 1.5 + Math.pow(hashOf("rr" + j), 1.6) * 0.45;
+      pos.set([Math.cos(a) * rr, (hashOf("ry" + j) - 0.5) * 0.03, Math.sin(a) * rr], (N + j) * 3);
+      size[N + j] = 0.6;
+      seed[N + j] = hashOf("s" + j);
+    }
+    const bGeo = new THREE.BufferGeometry();
+    bGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    bGeo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+    bGeo.setAttribute("aSeed", new THREE.BufferAttribute(seed, 1));
+    const bPts = new THREE.Points(bGeo, new THREE.ShaderMaterial({ vertexShader: BRAHMAN_VERT, fragmentShader: POINT_FRAG,
+      uniforms: { ...this.uniforms, ...this.moonUni }, transparent: true, depthWrite: false }));
+    bPts.frustumCulled = false;
+    const bRim = new THREE.Mesh(new THREE.SphereGeometry(1.005, 48, 32), new THREE.ShaderMaterial({
+      vertexShader: GLOW_VERT, fragmentShader: GLOW_FRAG, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uColor: { value: new THREE.Color(0xffc777) }, uPower: { value: 4 }, uStrength: { value: 0.1 } },
+    }));
+    this.moonRimMat = bRim.material as THREE.ShaderMaterial;
+    this.moonHaloMat = new THREE.ShaderMaterial({
+      vertexShader: GLOW_VERT, fragmentShader: HALO_FRAG, side: THREE.BackSide, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uColor: { value: new THREE.Color(0x9fb4d6) }, uPower: { value: 3 }, uStrength: { value: 0.2 } },
+    });
+    const bHalo = new THREE.Mesh(new THREE.SphereGeometry(1.22, 48, 32), this.moonHaloMat);
+    // The ring is tilted like a planet's; the ball spins slowly inside it.
+    this.moonSpin.add(this.moonBody, bPts);
+    this.moonSpin.rotation.set(0.42, 0, 0.18);
+    this.moon.add(this.moonSpin, bRim, bHalo);
+    this.moon.scale.setScalar(this.moonRadius);
     this.scene.add(this.moon);
     this.moonLabel = this.makeLabel("moon", "Brahman");
     this.setMoon(null);
@@ -422,6 +502,14 @@ export class GlobeScene {
     this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.5, 0.2, 0.6);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
+
+    this.cine = this.framed && this.horizon == null && !this.demo && !this.reduced;
+    if (this.cine) {
+      this.bars = document.createElement("div");
+      this.bars.className = "globe-bars";
+      this.bars.setAttribute("aria-hidden", "true");
+      host.appendChild(this.bars);
+    }
 
     this.bindEvents();
     this.resize();
@@ -455,14 +543,25 @@ export class GlobeScene {
     this.render();
   }
 
+  // A finished run (not a replay) gets the slow closing orbit instead of the working shots.
+  setFinished(done: boolean) {
+    this.finished = done;
+  }
+
   // Brahman's tally for this run: the lit share of the moon is proven / (proven + unconfirmed).
   setMoon(m: MoonState | null) {
+    // Size grows with the database: ~0.36 of the earth's radius at 4 lakh companies, ~0.44 at 1 crore.
+    this.moonCompanies = m?.companies ?? null;
+    const n = this.moonCompanies;
+    this.moonRadius = n ? Math.min(0.5, 0.26 + 0.06 * Math.log10(Math.max(1e4, n) / 1e4)) : 0.34;
+    this.moon.scale.setScalar(this.moonRadius * this.moonShrink);
     const decided = m ? m.proven + m.unconfirmed : 0;
     this.moonUsed = !!m && m.supplied > 0;
     this.moonTarget = decided ? m!.proven / decided : this.moonUsed ? 0.5 : 0.08;
-    const lines = !m || !m.supplied ? ["Brahman", "not asked yet"]
-      : !decided ? ["Brahman", `${m.supplied} supplied, checking`]
-      : ["Brahman", `${m.proven} of ${decided} proven · ${Math.round((m.proven / decided) * 100)}%`];
+    const name = n ? `Brahman · ${companiesWords(n)}` : "Brahman";
+    const lines = !m || !m.supplied ? [name, "not asked in this run"]
+      : !decided ? [name, `${m.supplied} supplied, checking`]
+      : [name, `${m.proven} of ${decided} supplied proven · ${Math.round((m.proven / decided) * 100)}%`];
     this.moonLabel.innerHTML = "<b></b><span></span>";
     this.moonLabel.querySelector("b")!.textContent = lines[0];
     this.moonLabel.querySelector("span")!.textContent = lines[1];
@@ -509,6 +608,7 @@ export class GlobeScene {
     const fx = animate && !this.reduced;
     if (sig.source === BRAHMAN) { this.feedMoon(sig, fx); return; }
     if (sig.kind === "search") {
+      if (fx) this.lastSearchAt = this.uniforms.uTime.value;
       if (fx) this.uniforms.uPulse.value = this.uniforms.uTime.value;
       const sat = sig.source ? this.satellite(sig.source) : null;
       if (sat && fx) {
@@ -533,10 +633,19 @@ export class GlobeScene {
     const local = this.dotLocal(s.dot);
     // No target countries: swing round to each hit. A kept site always wins; reads at most every 1.6 s.
     const t = this.uniforms.uTime.value;
+    if (sig.kind === "read") this.lastReadAt = t;
     if (sig.kind === "kept" && this.horizon == null) {
       this.aim = this.rotationFacing(local);
       this.aimAt = t;
       this.punchUntil = t + 2.6;
+      // The full hero shot at most every 7 s, so a burst of keeps doesn't turn into a strobe.
+      if (this.cine && t - this.lastHero > 7) {
+        this.shot = "hero";
+        this.shotUntil = t + 3.2;
+        this.lastHero = t;
+        this.heroSide = -this.heroSide;
+        this.punchUntil = t + 3.2;
+      }
     } else if (!this.focus.size && t > this.punchUntil && t - this.aimAt > 1.6) {
       this.aim = this.rotationFacing(local);
       this.aimAt = t;
@@ -568,6 +677,12 @@ export class GlobeScene {
   // with every detail already proven.
   private feedMoon(sig: GlobeSignal, fx: boolean) {
     if (fx) this.moonFlash = 1;
+    const t = this.uniforms.uTime.value;
+    if (fx && this.cine && this.moon.visible && t - this.lastMoonShot > 12 && t > this.shotUntil) {
+      this.shot = "moon";
+      this.shotUntil = t + 2.8;
+      this.lastMoonShot = t;
+    }
     const state = STATE_OF[sig.kind];
     if (!sig.site || !state) return;
     const s = this.light(sig.site, state, fx);
@@ -600,6 +715,7 @@ export class GlobeScene {
     this.renderer.dispose();
     this.renderer.domElement.remove();
     this.labelsLayer.remove();
+    this.bars?.remove();
   }
 
   // --- building blocks ------------------------------------------------------------------------------
@@ -746,7 +862,7 @@ export class GlobeScene {
       el.style.opacity = show ? String(opacity) : "0";
     };
     // Under the moon, clear of its disc.
-    if (this.moon.visible) put(this.moonLabel, this.moonBody.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, -0.24, 0)), true, this.moonUsed ? 1 : 0.9);
+    if (this.moon.visible) put(this.moonLabel, this.moon.position.clone().add(new THREE.Vector3(0, -this.moonRadius * this.moonShrink * 1.75, 0)), true, 1);
     for (const sat of this.satellites.values()) {
       const wp = sat.node.getWorldPosition(new THREE.Vector3());
       const behind = wp.clone().normalize().dot(camDir) < -0.2 && wp.length() < 2;
@@ -781,14 +897,18 @@ export class GlobeScene {
       this.punchUntil = 0;
       if (this.focusAim) this.aim = this.focusAim;
     }
-    const zoomTo = punching ? Math.min(this.zoom, 0.5) : this.zoom;
+    // The cinematic hero shot narrows the lens as well, so it moves in less far than the plain push-in.
+    const zoomTo = punching ? Math.min(this.zoom, this.cine ? 0.64 : 0.5) : this.zoom;
     this.zoomNow += (zoomTo - this.zoomNow) * (1 - Math.exp(-dt * (punching ? 2.2 : 1.3)));
     const close = Math.max(0, Math.min(1, (1 - this.zoomNow) / 0.5));
     this.coastMat.opacity = 0.2 + 0.3 * close;
     this.borderMat.opacity = 0.1 + 0.35 * close;
-    const dist = this.distance * this.zoomNow * (1.45 - 0.45 * e);
-    this.camera.position.set(0, 0.25 * this.zoomNow, dist);
-    this.camera.lookAt(0, 0.08 * this.zoomNow, 0);
+    if (this.cine) this.direct(t, dt);
+    else {
+      const dist = this.distance * this.zoomNow * (1.45 - 0.45 * e);
+      this.camera.position.set(0, 0.25 * this.zoomNow, dist);
+      this.camera.lookAt(0, 0.08 * this.zoomNow, 0);
+    }
     if (!this.drag.on) {
       if (this.aim && t > this.userUntil) {
         const k = 1 - Math.exp(-dt * (punching ? 3.4 : this.focus.size ? 1.8 : 3.4));
@@ -817,15 +937,21 @@ export class GlobeScene {
     }
     // The moon: phase eases to the current share proven; it bobs slowly and flashes when Brahman answers.
     this.moonPhase += (this.moonTarget - this.moonPhase) * (1 - Math.exp(-dt * 1.5));
-    const phi = Math.PI * (1 - this.moonPhase); // 0 = sun behind the camera (full), PI = behind the moon (new)
+    const phi = Math.PI * (1 - this.moonPhase); // 0 = sun behind the camera (all gold), PI = behind the planet (none)
     const toCam = this.camera.position.clone().sub(this.moon.position).normalize();
     const side = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), toCam).normalize();
-    this.moonSun.position.copy(toCam.multiplyScalar(Math.cos(phi)).add(side.multiplyScalar(Math.sin(phi)))).multiplyScalar(3);
+    this.moonUni.uSun.value.copy(toCam.multiplyScalar(Math.cos(phi)).add(side.multiplyScalar(Math.sin(phi)))).normalize();
     this.moonFlash = Math.max(0, this.moonFlash - dt * 1.2);
-    this.moonMat.emissiveIntensity = 0.38 + this.moonFlash * 1.6;
+    this.moonUni.uFlash.value = this.moonFlash;
+    this.moonUni.uUsed.value += ((this.moonUsed ? 1 : 0) - this.moonUni.uUsed.value) * (1 - Math.exp(-dt * 2));
     this.moon.position.set(this.moonBase.x, this.moonBase.y + Math.sin(t * 0.35) * 0.02, this.moonBase.z);
-    this.moonHalo.material.opacity = (this.moonUsed ? 0.08 + 0.1 * this.moonPhase : 0.06) + this.moonFlash * 0.4;
-    this.moonHalo.scale.setScalar(0.5 * (1 + this.moonFlash * 0.2));
+    this.moonUni.uCenter.value.copy(this.moon.position);
+    this.moonSpin.rotation.y += dt * 0.05;
+    // The atmosphere warms from a cool grey-blue to gold as Brahman proves more of what it supplied.
+    const warm = this.moonPhase * this.moonUni.uUsed.value;
+    this.moonHaloMat.uniforms.uColor.value.copy(this.coolGlow).lerp(this.warmGlow, warm);
+    this.moonHaloMat.uniforms.uStrength.value = 0.18 + 0.2 * warm + this.moonFlash * 0.4;
+    this.moonRimMat.uniforms.uColor.value.copy(this.coolGlow).lerp(this.warmGlow, warm);
     this.vaultFlash = Math.max(0, this.vaultFlash - dt * 1.4);
     this.vault.scale.setScalar(1 + this.vaultFlash * 0.6);
     this.vault.rotation.y += dt * 0.6;
@@ -883,6 +1009,48 @@ export class GlobeScene {
     this.schedule();
   };
 
+  // The director: choose the shot, ease the camera toward it, and place the camera.
+  private direct(t: number, dt: number) {
+    if (t > this.shotUntil && (this.shot === "hero" || this.shot === "moon")) this.shot = "track";
+    if (this.shot !== "hero" && this.shot !== "moon") {
+      this.shot = t < 4.5 && !this.finished ? "establish"
+        : this.finished ? "finale"
+        : t - this.lastReadAt < 5 ? "track"
+        : t - this.lastSearchAt < 8 ? "survey"
+        : "track";
+    }
+    // Hand-held sway: a few slow, unrelated sines, felt more than seen.
+    const sway = this.shot === "finale" || this.shot === "establish" ? 0 : 1;
+    const hy = sway * (0.004 * Math.sin(t * 0.83) + 0.0025 * Math.sin(t * 1.91 + 1.3));
+    const hp = sway * (0.003 * Math.sin(t * 0.67 + 2.1) + 0.002 * Math.sin(t * 1.53));
+    let to: { yaw: number; pitch: number; roll: number; fov: number; zoom: number };
+    let ease = 2.2; // seconds to settle
+    switch (this.shot) {
+      case "establish": to = { yaw: 0.05, pitch: 0.08, roll: 0, fov: 32, zoom: 1 }; ease = 1.6; break;
+      case "survey": to = { yaw: 0.16 * Math.sin(t * 0.07), pitch: 0.14, roll: 0, fov: 33, zoom: 1.1 }; ease = 2.6; break;
+      case "hero": to = { yaw: this.heroSide * 0.13, pitch: -0.04, roll: this.heroSide * 0.035, fov: 29, zoom: 1.05 }; ease = 0.55; break;
+      case "moon": to = { yaw: -0.13, pitch: -0.02, roll: -0.012, fov: 31, zoom: 1.12 }; ease = 0.8; break;
+      case "finale": to = { yaw: 0.22 * Math.sin(t * 0.045), pitch: 0.16 + 0.06 * Math.sin(t * 0.031), roll: 0, fov: 33, zoom: 1.06 }; ease = 3; break;
+      default: to = { yaw: 0.08 * Math.sin(t * 0.09 + 1), pitch: 0.04, roll: 0.006 * Math.sin(t * 0.29), fov: 31, zoom: 0.96 }; ease = 2.2;
+    }
+    for (const k of ["yaw", "pitch", "roll", "fov", "zoom"] as const) {
+      const [x, v] = smoothDamp(this.cam[k], to[k], this.camVel[k], ease, dt);
+      this.cam[k] = x;
+      this.camVel[k] = v;
+    }
+    const z = this.zoomNow * this.cam.zoom;
+    const look = this.tmp.set(0, 0.08 * this.zoomNow, 0);
+    this.euler.set(-(this.cam.pitch + hp), this.cam.yaw + hy, 0);
+    this.camera.position.set(0, 0.25 * this.zoomNow - look.y, this.distance * z).applyEuler(this.euler).add(look);
+    this.camera.lookAt(look);
+    this.camera.rotateZ(this.cam.roll);
+    if (Math.abs(this.camera.fov - this.cam.fov) > 0.001) {
+      this.camera.fov = this.cam.fov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.bars?.classList.toggle("on", this.shot === "hero" || this.shot === "moon");
+  }
+
   // Frames slower than ~45 fps for two seconds drop the bloom, then the pixel ratio.
   private adapt(ms: number) {
     if (this.quality === 0) return;
@@ -910,6 +1078,8 @@ export class GlobeScene {
 
   private resize = () => {
     const w = this.host.clientWidth || 1, h = this.host.clientHeight || 1;
+    this.moonShrink = w < 900 ? 0.6 : 1;
+    this.moon?.scale.setScalar(this.moonRadius * this.moonShrink);
     this.renderer.setSize(w, h, false);
     this.composer.setSize(w, h);
     this.bloom.resolution.set(w / 2, h / 2);
@@ -924,7 +1094,8 @@ export class GlobeScene {
       this.moonBase.set(-2.25, -0.05, 0.35);
     } else if (this.horizon == null) {
       this.camera.clearViewOffset();
-      this.moonBase.set(-0.6, -0.92, 0.35);
+      // Narrow screens: a smaller planet tucked below-left of the earth.
+      this.moonBase.set(-0.78, -1.12, 0.35);
     }
     if (this.horizon != null) {
       // Globe about 1.3x the view's width; at k = 1 it spans ~0.76 of the height with its top at ~0.12.
@@ -992,75 +1163,23 @@ export class GlobeScene {
   }
 }
 
-// The moon's surface as an equirectangular canvas: grey highlands with fine grain, a cluster of dark seas
-// (maria) on the side that faces the camera, and craters with a shadowed floor and a lit rim, a few with
-// bright rays. Seeded, so it is the same moon on every load.
-function moonSurface(): THREE.CanvasTexture {
-  const W = 1024, H = 512;
-  const c = document.createElement("canvas");
-  c.width = W; c.height = H;
-  const g = c.getContext("2d")!;
-  let seed = 7;
-  const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
-  g.fillStyle = "#a9a59d";
-  g.fillRect(0, 0, W, H);
-  // Grain.
-  const img = g.getImageData(0, 0, W, H);
-  for (let i = 0; i < img.data.length; i += 4) {
-    const n = (rnd() - 0.5) * 14;
-    img.data[i] += n; img.data[i + 1] += n; img.data[i + 2] += n;
-  }
-  g.putImageData(img, 0, 0);
-  const blob = (x: number, y: number, r: number, col: string, a: number) => {
-    const grad = g.createRadialGradient(x, y, 0, x, y, r);
-    grad.addColorStop(0, `rgba(${col},${a})`);
-    grad.addColorStop(0.65, `rgba(${col},${a * 0.8})`);
-    grad.addColorStop(1, `rgba(${col},0)`);
-    g.fillStyle = grad;
-    g.beginPath(); g.ellipse(x, y, r, r * (0.7 + rnd() * 0.5), rnd() * Math.PI, 0, Math.PI * 2); g.fill();
-  };
-  // Seas: around longitude 0 (x = W/2), which faces the camera.
-  const seas: [number, number, number][] = [[0.47, 0.33, 70], [0.53, 0.38, 60], [0.58, 0.46, 52], [0.43, 0.45, 48],
-    [0.5, 0.52, 40], [0.41, 0.6, 58], [0.56, 0.6, 34], [0.62, 0.36, 30], [0.37, 0.38, 40]];
-  for (const [x, y, r] of seas) blob(x * W, y * H, r, "70,69,66", 0.55);
-  for (let k = 0; k < 40; k++) blob((0.35 + rnd() * 0.32) * W, (0.25 + rnd() * 0.45) * H, 8 + rnd() * 22, "74,72,68", 0.25);
-  // Craters: shadowed floor, lit rim toward the upper left.
-  const crater = (x: number, y: number, r: number) => {
-    g.fillStyle = `rgba(70,68,64,${0.12 + 0.18 * Math.min(1, r / 8)})`;
-    g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
-    g.lineWidth = Math.max(0.6, r * 0.18);
-    g.strokeStyle = "rgba(225,221,213,0.28)";
-    g.beginPath(); g.arc(x, y, r, Math.PI * 0.9, Math.PI * 1.9); g.stroke();
-    g.strokeStyle = "rgba(45,43,40,0.22)";
-    g.beginPath(); g.arc(x, y, r, Math.PI * 1.9, Math.PI * 2.9); g.stroke();
-  };
-  for (let k = 0; k < 900; k++) crater(rnd() * W, (0.06 + rnd() * 0.88) * H, 0.6 + Math.pow(rnd(), 5) * 12);
-  // A few young craters with bright rays.
-  for (const [x, y, r] of [[0.48, 0.78, 7], [0.4, 0.3, 5], [0.6, 0.28, 4]] as [number, number, number][]) {
-    g.strokeStyle = "rgba(240,236,228,0.18)";
-    for (let k = 0; k < 18; k++) {
-      const a = rnd() * Math.PI * 2, len = r * (6 + rnd() * 14);
-      g.lineWidth = 1 + rnd() * 1.5;
-      g.beginPath(); g.moveTo(x * W, y * H); g.lineTo(x * W + Math.cos(a) * len, y * H + Math.sin(a) * len * 0.6); g.stroke();
-    }
-    g.fillStyle = "rgba(245,242,235,0.9)";
-    g.beginPath(); g.arc(x * W, y * H, r, 0, Math.PI * 2); g.fill();
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  return tex;
+type Shot = "establish" | "survey" | "track" | "hero" | "moon" | "finale";
+
+// A critically damped spring (as in game cameras): eases in and out with no overshoot, and keeps its speed
+// when the target moves mid-flight, so one shot flows into the next without a jolt.
+function smoothDamp(x: number, to: number, v: number, time: number, dt: number): [number, number] {
+  const w = 2 / Math.max(0.0001, time);
+  const k = w * dt;
+  const e = 1 / (1 + k + 0.48 * k * k + 0.235 * k * k * k);
+  const d = x - to;
+  const tmp = (v + w * d) * dt;
+  const nv = (v - w * tmp) * e;
+  return [to + (d + tmp) * e, nv];
 }
 
-function glowTexture(): THREE.CanvasTexture {
-  const c = document.createElement("canvas");
-  c.width = c.height = 128;
-  const g = c.getContext("2d")!;
-  const grad = g.createRadialGradient(64, 64, 20, 64, 64, 64);
-  grad.addColorStop(0, "rgba(255,255,255,0.7)");
-  grad.addColorStop(0.5, "rgba(255,255,255,0.12)");
-  grad.addColorStop(1, "rgba(255,255,255,0)");
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 128, 128);
-  return new THREE.CanvasTexture(c);
+// A database size the way it's said in India: "4.2 lakh companies", "1.3 crore companies".
+function companiesWords(n: number): string {
+  if (n >= 1e7) return `${(n / 1e7).toFixed(n >= 1e8 ? 0 : 1)} crore companies`;
+  if (n >= 1e5) return `${(n / 1e5).toFixed(n >= 1e6 ? 0 : 1)} lakh companies`;
+  return `${n.toLocaleString("en-IN")} companies`;
 }
