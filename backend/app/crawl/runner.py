@@ -226,7 +226,7 @@ class CrawlRunner:
         what = " ".join(x for x in (d.industry, "companies" if d.industry else "") if x) or "companies"
         if d.technology:
             what += f" using {d.technology}"
-        where = ", ".join(d.countries) or (d.region or "").replace("_", " ")
+        where = d.place_label
         return f"Searching {SOURCE_NAMES.get(name, name)} for {what}" + (f" in {where}" if where else "")
 
     # --- frontier ---------------------------------------------------------------------------
@@ -391,7 +391,7 @@ class CrawlRunner:
                 Evidence.verdict.in_(("Confirmed", "Likely")))).scalars().all()
             homeless = [{"company": e.company, "verdict": e.verdict, "quote": e.quote, "url": e.url,
                          "date": e.evidence_date, "type": e.source_type, "strength": e.strength} for e in homeless]
-        if not (named and d.countries) and not homeless:
+        if not (named and d.target_countries) and not homeless:
             return []
         self.note("search", f"Matching {len(named) + len(homeless)} named companies to registry entries "
                             "(Wikidata, GLEIF, SEC)", source="registries")
@@ -785,16 +785,16 @@ class CrawlRunner:
             if registered_domain(page.url) == site and not unreadable(page):
                 checked.append((url_id, result, page))
         country, how = pages_country([doc] + [page for _id, _r, page in checked])
-        wanted = self.spec.discovery.countries
+        wanted, place = self.spec.discovery.target_countries, self.spec.discovery.place_label
         if country in wanted:
             return IN_COUNTRY, f"based in {country} ({how})", checked
         if country:
-            return OUTSIDE_COUNTRY, f"based in {country}, outside {', '.join(wanted)} ({how})", checked
+            return OUTSIDE_COUNTRY, f"based in {country}, outside {place} ({how})", checked
         read = len(checked)
         pages_read = f" ({', '.join(p.url for _i, _r, p in checked)})" if read else ""
         why = how or ("no address, country-code domain or one-country phone numbers on the homepage or "
                       f"{read} company page(s) read{pages_read}")
-        return COUNTRY_UNKNOWN, (f"could not confirm it is based in {', '.join(wanted)}: {why}"
+        return COUNTRY_UNKNOWN, (f"could not confirm it is based in {place}: {why}"
                                  + ("; the page budget stopped the check" if stopped else "")), checked
 
     def _extracted(self, doc: PageDoc) -> dict[str, list[Any]]:

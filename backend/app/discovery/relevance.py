@@ -63,18 +63,19 @@ def country_status(doc: PageDoc, spec: ExtractionSpec, method: str, hint: dict |
     URLs the user typed are always kept, so for them an unknown country is NOT_CHECKED, not COUNTRY_UNKNOWN.
     """
     d = spec.discovery
-    if not d.countries or not d.strict_countries or method == "seed":
+    wanted = d.target_countries
+    if not wanted or not d.strict_countries or method == "seed":
         return NOT_CHECKED, ""
     if country := country_iso((hint or {}).get("country")):
         how = f"{method} says {country}"
     else:
         country, how = site_country(doc), "the homepage"
     if country:
-        if country in d.countries:
+        if country in wanted:
             return IN_COUNTRY, f"based in {country} ({how})"
-        return OUTSIDE_COUNTRY, f"based in {country}, outside {', '.join(d.countries)} ({how})"
+        return OUTSIDE_COUNTRY, f"based in {country}, outside {d.place_label} ({how})"
     if method not in REGISTRIES:
-        return COUNTRY_UNKNOWN, f"could not confirm it is based in {', '.join(d.countries)}"
+        return COUNTRY_UNKNOWN, f"could not confirm it is based in {d.place_label}"
     return NOT_CHECKED, ""
 
 
@@ -168,10 +169,10 @@ def off_topic_reason(doc: PageDoc, spec: ExtractionSpec, check_country: bool = T
                f"{doc.text[:20_000]} ".lower()
         if not any(t in text for t in industry_terms(subject)):
             return f"homepage does not mention {subject!r}"
-    if d.countries and check_country:
+    if d.target_countries and check_country:
         country = site_country(doc)
-        if country and country not in d.countries:
-            return f"appears to be based in {country}, not {', '.join(d.countries)}"
+        if country and country not in d.target_countries:
+            return f"appears to be based in {country}, not {d.place_label}"
     return None
 
 

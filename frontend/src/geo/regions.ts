@@ -1,8 +1,9 @@
-// The countries each region of a question covers. Mirrors REGION_COUNTRIES in backend/app/discovery/providers.py,
+// The countries each region of a question covers. Mirrors REGION_COUNTRIES in backend/app/spec/regions.py,
 // which decides where the search looks, so the globe lights up exactly the countries the run searches.
 export const REGION_COUNTRIES: Record<string, string[]> = {
   europe: ["GB", "DE", "FR", "ES", "IT", "NL", "BE", "SE", "NO", "DK", "FI", "PL", "IE", "CH", "AT", "PT", "EE",
-    "LU", "CZ", "HU", "GR", "RO"],
+    "LU", "CZ", "HU", "GR", "RO", "RU", "UA", "SK", "BG", "HR", "LT", "SI", "RS", "LV", "BY", "CY", "IS",
+    "BA", "AL", "MT", "MK", "MD", "ME", "MC", "LI", "AD", "SM", "VA"],
   north_america: ["US", "CA", "MX"],
   asia: ["IN", "JP", "CN", "KR", "TW", "SG", "HK", "AE", "IL", "ID", "MY", "TH", "VN", "PH"],
   africa: ["ZA", "NG", "EG", "KE", "MA"],

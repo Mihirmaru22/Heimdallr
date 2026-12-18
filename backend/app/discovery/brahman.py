@@ -13,7 +13,7 @@ import psycopg
 from sqlalchemy import select
 
 from app.crawl.urlnorm import homepage, registered_domain
-from app.discovery.providers import REGION_COUNTRIES, DiscoveryResult
+from app.discovery.providers import DiscoveryResult
 from app.evidence.products import product_for
 from app.extract.deterministic import NOT_CONTACT_RE
 from app.kb.pdl import kb_dsn
@@ -77,12 +77,7 @@ def _safe_connect():
 
 
 def _target_countries(spec: ExtractionSpec) -> list[str]:
-    d = spec.discovery
-    if d.countries:
-        return [c.upper() for c in d.countries]
-    if d.region and d.region in REGION_COUNTRIES:
-        return list(REGION_COUNTRIES[d.region])
-    return []
+    return spec.discovery.target_countries
 
 
 def _keyword_groups(spec: ExtractionSpec) -> list[list[str]]:

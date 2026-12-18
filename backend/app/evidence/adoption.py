@@ -36,7 +36,10 @@ ACTIVE_VERBS = (r"uses|using|use|implemented|implements|implementing|deployed|de
 OUTCOME_VERBS = (r"achieves|achieved|achieving|transforms|transformed|transforming|fuels|fuelled|fueled|"
                  r"scales|scaled|scaling|streamlines|streamlined|streamlining|grows|grew|growing|"
                  r"moderni[sz]es|moderni[sz]ed|moderni[sz]ing|boosts|boosted|unifies|unified|automates|automated|"
-                 r"accelerates|accelerated|simplifies|simplified|centrali[sz]es|centrali[sz]ed")
+                 r"accelerates|accelerated|simplifies|simplified|centrali[sz]es|centrali[sz]ed|"
+                 r"improves|improved|reduces|reduced|cuts|saves|saved|speeds|increases|increased|enhances|"
+                 r"enhanced|optimi[sz]es|optimi[sz]ed|delivers|delivered|drives|gains|builds|develops|launches|"
+                 r"unlocks|empowers|elevates|expands|consolidates|consolidated|revolutioni[sz]es")
 # The product as the subject, the organisation as the object: "NetSuite powers GetBusy", "NetSuite helps Paysend".
 PRODUCT_VERBS = r"powers|powered|helps|helped|enables|enabled|supports|supported|underpins|underpinned"
 # The noun forms of adopting: "Acme's implementation of NetSuite", "its selection, implementation and use of".
@@ -99,6 +102,9 @@ GENERIC = {
     "proven", "latest", "application", "applications", "developers", "developer", "vision", "home", "page",
     "products", "product", "features", "feature", "capabilities", "benefits", "faq", "faqs", "resources",
     "work", "projects", "testimonials", "industries", "industry", "europe", "world", "worldwide",
+    # technical nouns a model or a heading writes where a customer would be ("REST API"): never one name alone
+    "api", "apis", "rest", "data", "database", "databases", "app", "apps", "low-code", "analytics", "ai", "sdk",
+    "web", "mobile", "digital", "technology", "technologies", "system", "systems", "tool", "tools",
 }
 
 
@@ -172,13 +178,26 @@ def _is_country(name: str) -> bool:
     return bool(parts) and all(p in COUNTRY_NAMES for p in parts)
 
 
+HEADLINE_VERB = re.compile(rf"(?:{ACTIVE_VERBS}|{OUTCOME_VERBS}|{PRODUCT_VERBS})")
+
+
+def headline_cut(name: str) -> str:
+    """A name taken from a story's headline ends where the headline's verb starts: "BSI Improves" -> "BSI", "NRI
+    Reduces Application Development Efforts" -> "NRI". Only a capitalised verb after the first word ends it."""
+    words = name.split()
+    for i, w in enumerate(words[1:], start=1):
+        if w[:1].isupper() and HEADLINE_VERB.fullmatch(w.lower().rstrip(".,;:")):
+            return " ".join(words[:i]).strip(" ,;:-")
+    return name
+
+
 def clean_name(raw: str) -> str:
     """The name without the words that open a sentence or a clause ("In 2019 CONMED Corporation" -> "CONMED
     Corporation") or end a page's furniture ("Millwall Case Study" -> "Millwall"), or "" when what is left is no
     name: nothing name-like ("Many Retailers", "The Companies", "UK"), a contraction ("Don't", "We've"), a
     description ("A Global CRM Leader", "Leading Senior Living Organisation"), a phrase about many ("Microsoft
     Customers") or a headline's words ("Hospitality Leaders In The UK Are")."""
-    words = raw.strip(" ,;:-").split()
+    words = headline_cut(raw.strip(" ,;:-")).split()
     if words and words[0] in ("A", "An"):
         return ""  # "a Global Food Distributor": a description, not a name
     while words and (words[0].lower().strip(".,") in LEADING or re.fullmatch(r"[0-9]{2,4}[,.]?", words[0])):

@@ -24,6 +24,9 @@ from app.search import LOOKUP, SearchError, SearchHub
 NAME_NOISE = {"inc", "corp", "corporation", "co", "company", "companies", "holding", "holdings", "group", "ltd",
               "plc", "sa", "nv", "ag", "se", "llc", "lp", "the", "and", "of", "international", "intl", "de", "del",
               "gmbh", "limited", "pvt", "private"}
+# Words a company adds to its name to make a website address ("bsigroup", "getbusy", "nri-global").
+SITE_WORDS = {"global", "world", "worldwide", "online", "hq", "corp", "inc", "plc", "ltd", "uk", "us", "usa", "eu",
+              "tech", "solutions", "systems", "get", "go", "my", "the", "team", "careers", "web"}
 TOP = 5  # search results considered
 AGREE = 3  # of them on one domain
 
@@ -41,6 +44,11 @@ def domain_fits(domain: str, company: str) -> bool:
     joined = "".join(words)
     if len(label) == 2:
         return label == joined
+    if len(joined) <= 4 and len(label) > len(joined):
+        # A short name (an acronym) inside a longer address is another name ("sfgov.org" is not SFG's) unless what
+        # is left is a company word ("bsigroup.com" is BSI's).
+        rest = label.removeprefix(joined) if label.startswith(joined) else label.removesuffix(joined)
+        return rest != label and rest in NAME_NOISE | SITE_WORDS
     return len(label) >= 3 and (label in joined or any(len(w) >= 3 and w in label for w in words))
 
 

@@ -112,3 +112,25 @@ def test_a_public_body_is_not_a_company():
     # A company whose name or domain merely contains "gov" is still a company.
     c = one([proof("Govia", website="https://govia.co.uk/")], [fact("govia.co.uk", "country", "GB", by="registry: x")])
     assert decide(c, spec())[0] == DELIVERED
+
+
+def test_a_name_only_company_from_the_same_story_joins_the_one_with_a_website():
+    # Oracle APEX run (2026-12-17): "Adenza" and "Adenza AxiomSL" from one announcement were two rows.
+    url = "https://www.oracle.com/news/announcement/adenza-chooses-oracle-autonomous-database/"
+    companies = group_companies([proof("Adenza", url=url), proof("Adenza AxiomSL", website="https://axiomsl.com/",
+                                                                 url=url)], [], [], [])
+    (c,) = companies.values()
+    assert c.website == "https://axiomsl.com/" and set(c.names) == {"Adenza", "Adenza AxiomSL"}
+    # a different page, or a name that does not start the other, keeps two companies
+    assert len(group_companies([proof("Adenza", url=url + "x"), proof("Adenza AxiomSL", website="https://axiomsl.com/",
+                                                                     url=url)], [], [], [])) == 2
+    assert len(group_companies([proof("Acme", url=url), proof("Zeta Acme", website="https://zeta.com/", url=url)],
+                               [], [], [])) == 2
+
+
+def test_the_row_links_the_page_about_the_company_before_a_listing():
+    listing = proof("BSI", website="https://bsigroup.com/", url="https://www.oracle.com/customers/")
+    story = proof("BSI", website="https://bsigroup.com/", url="https://www.oracle.com/customers/bsi/")
+    c = one([listing, story])
+    _status, _reasons, details = decide(c, spec(countries=[]))
+    assert details["proof_url"] == "https://www.oracle.com/customers/bsi/"

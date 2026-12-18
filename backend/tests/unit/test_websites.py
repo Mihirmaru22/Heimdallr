@@ -48,3 +48,9 @@ async def test_two_letter_acronym_company_matches_exact_domain_and_uppercase_tok
     urls = ["https://www.hp.com/"] * 5
     site, how = await finder(urls, {"https://www.hp.com/": "HP | Official Site"}).find("HP")
     assert site == "https://www.hp.com/" and "homepage names it" in how
+
+
+def test_a_short_name_inside_a_longer_address_needs_a_company_word_for_the_rest():
+    # Oracle APEX run (2026-12-17): SFG got sfgov.org, San Francisco's city government.
+    assert not domain_fits("sfgov.org", "SFG")
+    assert domain_fits("bsigroup.com", "BSI") and domain_fits("jbsglobal.com", "JBS") and domain_fits("nri.com", "NRI")

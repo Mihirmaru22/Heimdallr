@@ -20,7 +20,14 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.crawl.urlnorm import registered_domain
-from app.evidence.adoption import fullest_name, organisations_named, rule_uses, title_organisation
+from app.evidence.adoption import (
+    clean_name,
+    fullest_name,
+    headline_cut,
+    organisations_named,
+    rule_uses,
+    title_organisation,
+)
 from app.evidence.judge import USE, Judge, makes_product, rule_relationship
 from app.evidence.products import Product
 from app.llm.openrouter import LLMUnavailable
@@ -247,7 +254,9 @@ async def read_page(judge: Judge, product: Product, title: str, sentences: list[
         return ruled, "" if ruled else "not read: the model's answer could not be read (two models tried)"
     out: list[Found] = []
     for c in reading.customers[:MAX_CUSTOMERS * 2]:
-        name = c.name.strip().strip(".,;:")
+        name = model_name(c.name)
+        if not name:
+            continue
         quote = sentences[min(c.quote, len(sentences)) - 1]
         # The model only points: the name must be on the page, and the quote (or the title) must name it.
         if not _contains(text, name) or not (_contains(quote, name) or _contains(title, name)):
@@ -272,6 +281,17 @@ async def read_page(judge: Judge, product: Product, title: str, sentences: list[
         await _second_reading(judge, messages, reply.model, out)
     out += [f for f in ruled if not any(_same(f.customer, o.customer) for o in out)]
     return out, "" if out else "the page names no organisation that uses it"
+
+
+def model_name(raw: str) -> str:
+    """The customer name a model gave, held to the rules a sentence's name is: "" for a description where a name
+    would be ("A public sector healthcare organization"), a technical term ("REST API") or a phrase about many;
+    a headline's verb and what follows it are cut ("BSI Improves" -> "BSI"). A name written with a small first
+    letter and capitals inside ("easyJet", "eBay") is a brand, kept as written."""
+    name = " ".join(raw.split()).strip(" .,;:")
+    if re.match(r"[a-z]+[A-Z]", name):
+        return name
+    return headline_cut(name) if clean_name(name) else ""
 
 
 def _same(a: str, b: str) -> bool:

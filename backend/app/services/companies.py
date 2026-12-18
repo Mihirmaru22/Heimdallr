@@ -28,6 +28,7 @@ from sqlalchemy import delete, select
 
 from app.crawl.urlnorm import homepage, public_suffix, registered_domain
 from app.db import session_scope
+from app.evidence.adoption import slug_words
 from app.evidence.judge import VERDICT_RANK
 from app.models import CompanyFact, DiscoveredUrl, Evidence, ExtractedRecord, JobCompany
 from app.services.catalog_store import accumulate_job_catalog
@@ -51,6 +52,41 @@ def name_key(name: str) -> str:
     Limited (BSV)" and "Bharat Serums and Vaccines Limited": a bracketed short form is not part of the name."""
     name = re.sub(r"\([^)]*\)", " ", name)
     return "name:" + re.sub(r"[^a-z0-9]+", "", NOISE.sub(" ", name.casefold()))
+
+
+def page_about(url: str, names: list[str]) -> bool:
+    """The page's address names the company ("/customers/bsi/" for BSI), as a story about it does."""
+    slug = slug_words(url)
+    return any((words := {w for w in re.findall(r"[a-z0-9]+", n.casefold()) if len(w) > 1}) and words <= slug
+               for n in names)
+
+
+def _words_of(name: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", NOISE.sub(" ", name.casefold()))
+
+
+def merge_same_story(companies: dict[str, Company]) -> None:
+    """A company known only by name joins the company with a website that the same proof page names, when one
+    name starts the other ("Adenza" and "Adenza AxiomSL" from one Oracle announcement; "BSI" and "BSI Improves"
+    from one story): one page about one organisation is one row, not two."""
+    with_site = [c for c in companies.values() if c.website and c.proof]
+    for c in [c for c in companies.values() if not c.website and c.proof]:
+        urls = {e["url"] for e in c.proof}
+        for o in with_site:
+            if not urls & {e["url"] for e in o.proof}:
+                continue
+            if not any((a := _words_of(x)) and (b := _words_of(y)) and (a[:len(b)] == b or b[:len(a)] == a)
+                       for x in c.names for y in o.names):
+                continue
+            for n in c.names:
+                if n not in o.names:
+                    o.names.append(n)
+            o.proof += c.proof
+            o.rejected += c.rejected
+            o.facts += c.facts
+            o.sources += [s for s in c.sources if s not in o.sources]
+            companies.pop(c.key, None)
+            break
 
 
 def public_body_suffix(website: str) -> str:
@@ -85,7 +121,10 @@ def decide(c: Company, spec: ExtractionSpec) -> tuple[str, list[str], dict[str, 
     """(status, reasons, details) for one company. Pure: the same facts always give the same decision."""
     d = spec.discovery
     reasons: list[str] = []
-    best = max(c.proof, key=lambda e: (VERDICT_RANK.get(e["verdict"], 0), e["strength"]), default=None)
+    # Among equally strong proof, the page about this company (its story, /customers/bsi/) before a page listing
+    # many (/customers/): the row's link should open on the company.
+    best = max(c.proof, key=lambda e: (VERDICT_RANK.get(e["verdict"], 0), e["strength"], page_about(e["url"], c.names)),
+               default=None)
     record_verdict = (c.record.data.get("uses_technology") if c.record is not None else None) or ""
     verdict = best["verdict"] if best else record_verdict
     details = {"proof_verdict": verdict, "proof_url": best["url"] if best else "",
@@ -103,7 +142,7 @@ def decide(c: Company, spec: ExtractionSpec) -> tuple[str, list[str], dict[str, 
     # Country: the strongest kind of evidence that settles it decides; within a kind, several countries settle
     # nothing (a branch office looks like a headquarters).
     country_state = "n/a"
-    if d.countries:
+    if d.target_countries:
         country_state = "unconfirmed"
         facts = sorted((f for f in c.facts if f["kind"] == "country"), key=lambda f: country_rank(f["by"]))
         for rank in sorted({country_rank(f["by"]) for f in facts}):
@@ -112,7 +151,7 @@ def decide(c: Company, spec: ExtractionSpec) -> tuple[str, list[str], dict[str, 
                 (iso,) = settled
                 how = next(f for f in facts if country_rank(f["by"]) == rank and f["value"] == iso)
                 details["country"], details["country_by"] = iso, f"{how['by']}: {how['detail']}"[:500]
-                country_state = "in" if iso in d.countries else "out"
+                country_state = "in" if iso in d.target_countries else "out"
                 reasons.append(f"country: {iso} ({how['by']}: {how['detail']})"[:400])
                 break
         else:
@@ -219,6 +258,7 @@ def group_companies(evidence: list[dict[str, Any]], facts: list[dict[str, Any]],
         elif s["reason"]:
             c.facts.append({"site": c.key, "company": c.name, "kind": "crawl", "value": s["status"], "by": "crawler",
                             "detail": s["reason"], "source_url": s["url"], "quote": ""})
+    merge_same_story(companies)
     return companies
 
 
@@ -261,7 +301,10 @@ def build_companies(job_id: uuid.UUID, org_id: uuid.UUID, spec: ExtractionSpec) 
 def _record_from_proof(db, org_id: uuid.UUID, job_id: uuid.UUID, c: Company, spec: ExtractionSpec) -> ExtractedRecord:
     """A row for a delivered company no page of which was crawled (its website could not be read, or none is
     known): its name, website and proof, each traced to the source that gave it."""
-    best = max(c.proof, key=lambda e: (VERDICT_RANK.get(e["verdict"], 0), e["strength"]), default=None) or {}
+    # Among equally strong proof, the page about this company (its story, /customers/bsi/) before a page listing
+    # many (/customers/): the row's link should open on the company.
+    best = max(c.proof, key=lambda e: (VERDICT_RANK.get(e["verdict"], 0), e["strength"], page_about(e["url"], c.names)),
+               default=None) or {}
     values = {"company_name": c.name, "website_url": c.website, "uses_technology": best.get("verdict", ""),
               "evidence": best.get("quote", ""), "evidence_url": best.get("url", ""),
               "evidence_date": best.get("evidence_date") or None, "evidence_type": best.get("source_type", "")}

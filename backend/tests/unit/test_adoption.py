@@ -206,3 +206,23 @@ def test_the_last_item_of_a_list_and_two_names_joined_by_and_are_not_one_subject
     text = ("Charlotte Tilbury and Lovesac both appear here. Charlotte Tilbury implemented NetSuite's advanced "
             "financials.")
     assert fullest_name("Charlotte Tilbury", [text], NETSUITE) == "Charlotte Tilbury"
+
+
+def test_a_headline_verb_ends_a_name():
+    from app.evidence.adoption import clean_name, headline_cut
+
+    assert clean_name("BSI Improves") == "BSI"
+    assert clean_name("NRI Reduces Application Development Efforts") == "NRI"
+    assert headline_cut("Industrial Scientific Cuts Order Errors") == "Industrial Scientific"
+    assert clean_name("Heart of Midlothian") == "Heart of Midlothian"
+    assert clean_name("REST API") == ""
+
+
+def test_a_models_customer_name_is_held_to_the_same_rules():
+    from app.evidence.thirdparty import model_name
+
+    assert model_name("A public sector healthcare organization") == ""
+    assert model_name("A leading building materials enterprise in the Middle East") == ""
+    assert model_name("REST API") == ""
+    assert model_name("BSI Improves") == "BSI"
+    assert model_name("easyJet") == "easyJet" and model_name("AV") == "AV"
