@@ -279,8 +279,8 @@ function Step({ b, working, freshFrom, calm = false, proof }: { b: Block; workin
 // A replay of a finished run: its stored lines handed in one by one, sped up. `now` is the recorded time reached.
 export type ResearchReplay = { now: number; speed: number; progress: number; recordedMs: number; replayMs: number };
 
-export default function Research({ lines, live, state, title, question, elapsed, createdAt, focus, stats, summary: done, actions, crumbs, replay = null }: {
-  lines: Activity[]; live: boolean; focus: string[]; state: string; title: string; question?: string; elapsed: number | null;
+export default function Research({ lines, live, state, title, question, elapsed, createdAt, focus, stats, summary: done, actions, crumbs, replay = null, focusLabel, places }: {
+  lines: Activity[]; live: boolean; focus: string[]; focusLabel?: string; places?: Record<string, string>; state: string; title: string; question?: string; elapsed: number | null;
   createdAt: string | null; stats: ResearchStat[]; summary?: string; actions: ReactNode; crumbs: ReactNode; replay?: ResearchReplay | null;
 }) {
   const tick = useNow(live);
@@ -345,7 +345,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
   return (
     <section className="rs" aria-label="Live research">
       <div className="rs-stage force-dark">
-      <LazyGlobe signals={signals} focus={focus} framed moon={moon} finished={!moving} className="rs-globe" />
+      <LazyGlobe signals={signals} focus={focus} framed moon={moon} finished={!moving} places={places} className="rs-globe" />
       <div className="rs-scrim" aria-hidden />
       <div className="rs-stage-grid">
       <header className="rs-top">
@@ -418,7 +418,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
         <span><i className="lg search" />search</span><span><i className="lg seen" />page read</span><span><i className="lg kept" />kept</span>
         <span><i className="lg found" />detail found</span><span><i className="lg dropped" />dropped</span>
         <span title="Brahman, our own company database. Its gold dots show how much of what it supplied in this run was proven."><i className="lg moon" />Brahman planet: gold = share proven</span>
-        {focus.length > 0 && <span><i className="lg focus" />{focus.join(", ")}</span>}
+        {focus.length > 0 && <span><i className="lg focus" />{focusLabel || focus.join(", ")}</span>}
       </div>
       </div>
       </div>

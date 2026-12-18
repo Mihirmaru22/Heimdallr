@@ -424,10 +424,13 @@ button:hover:not(:disabled) .ico-go, .btn:hover .ico-go { transform: translateX(
 .globe-bars.on::before, .globe-bars.on::after { height: 6.5%; }
 @media (prefers-reduced-motion: reduce) { .globe-bars { display: none; } }
 .globe-label.moon { margin: 0 0 0 -140px; width: 280px; text-align: center; white-space: normal; color: #f3e6d2; display: grid; gap: 1px; }
+.globe-label.moon.above { translate: 0 -100%; }
 .globe-label.moon b { font-family: var(--f-display); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; }
 .globe-label.moon span { color: #cdbfa9; }
 .globe-label.moon.idle { color: #c3cad4; }
 .globe-label.moon.idle span { color: #a0a8b3; }
+.globe-label.country { translate: -50% -50%; font-family: var(--f-display); font-size: 10px; font-weight: 650; letter-spacing: .14em;
+  text-transform: uppercase; color: #ffe6da; text-shadow: 0 0 4px #06070a, 0 0 10px #06070a, 0 1px 2px #000; pointer-events: none; }
 .globe-label.site { margin: -12px 0 0 12px; padding: 3px 8px; border-radius: 6px; background: rgba(255, 122, 69, .16); border: 1px solid rgba(255, 122, 69, .5);
   color: #ffe0d1; box-shadow: 0 0 18px rgba(255, 122, 69, .35); }
 .globe-label.site::before { content: "kept "; color: #ff9466; }
