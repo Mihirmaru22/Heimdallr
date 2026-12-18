@@ -45,7 +45,10 @@ def list_records(job_id: uuid.UUID, ctx: OrgContext = Depends(org_member), db: S
     if q:
         escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         query = query.where(cast(ExtractedRecord.data, String).ilike(f"%{escaped}%", escape="\\"))
-    items, total = paginate(db, query.order_by(SORTS[sort], ExtractedRecord.id), limit, offset)
+    # Rows in the sheet (companies that meet the question, e.g. in the asked countries) always come before
+    # excluded ones, so "all rows" still shows the asked companies first.
+    items, total = paginate(db, query.order_by(ExtractedRecord.excluded.asc(), SORTS[sort], ExtractedRecord.id),
+                            limit, offset)
     return Page(items=[RecordOut.model_validate(r) for r in items], total=total, limit=limit, offset=offset)
 
 
