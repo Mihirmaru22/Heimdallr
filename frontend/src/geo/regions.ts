@@ -17,8 +17,9 @@ const REGION_NAMES: Record<string, string> = { europe: "Europe", north_america: 
 // else every country of its region. The label is what the legend shows.
 export function questionFocus(d: { countries?: string[] | null; region?: string | null } | undefined) {
   const countries = d?.countries ?? [];
-  if (countries.length) return { countries, label: countries.join(", ") };
+  if (countries.length) return { countries, label: countries.join(", "), where: countries.length <= 3 ? countries.join(", ") : `the ${countries.length} asked countries` };
   const region = d?.region ?? "";
   const list = REGION_COUNTRIES[region] ?? [];
-  return { countries: list, label: list.length ? `${REGION_NAMES[region] ?? region} · ${list.length} countries searched` : "" };
+  const name = list.length ? REGION_NAMES[region] ?? region : "";
+  return { countries: list, label: name ? `${name} · ${list.length} countries searched` : "", where: name };
 }
