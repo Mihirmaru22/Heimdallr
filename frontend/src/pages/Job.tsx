@@ -112,13 +112,24 @@ export default function JobPage({ orgId }: { orgId: string }) {
       </div>
       {tab === "activity" && <ActivityFeed lines={activity.lines} live={!terminal} error={activity.error} />}
       {tab === "companies" && <Companies base={base} jobId={jobId!} terminal={terminal} />}
-      {tab === "records" && schema.data && <Records base={base} jobId={jobId!} schema={schema.data} terminal={terminal} />}
+      {tab === "records" && schema.data && <Records base={base} jobId={jobId!} schema={schema.data} terminal={terminal} where={focus.where} companies={settled.data?.items ?? []} />}
       {tab === "urls" && <Urls base={base} jobId={jobId!} />}
     </div>
   );
 }
 
-function Records({ base, jobId, schema, terminal }: { base: string; jobId: string; schema: Schema; terminal: boolean }) {
+// A row's company: where the finished run placed it and why it is in or out of the sheet.
+function countryCell(co: CompanyRow | undefined, where: string) {
+  if (!co) return <span className="muted">-</span>;
+  if (co.status === "elsewhere") return <span title={co.country_by}>{co.country} <span className="small muted">· outside {where}</span></span>;
+  if (co.status === "country unconfirmed") return <span className="muted" title={co.reasons.join("\n")}>not confirmed</span>;
+  return <span title={co.country_by}>{co.country || <span className="muted">-</span>}</span>;
+}
+
+function Records({ base, jobId, schema, terminal, where, companies }: { base: string; jobId: string; schema: Schema;
+  terminal: boolean; where: string; companies: CompanyRow[] }) {
+  const byRecord = useMemo(() => new Map(companies.filter((c) => c.record_id).map((c) => [c.record_id!, c])), [companies]);
+  const showCountry = !!where && byRecord.size > 0;
   const [status, setStatus] = useState("");
   const [excluded, setExcluded] = useState<"" | "true" | "false">("false");
   const [q, setQ] = useState("");
@@ -145,18 +156,22 @@ function Records({ base, jobId, schema, terminal }: { base: string; jobId: strin
           <option value="">All statuses</option><option value="valid">Every field</option>
           <option value="partial">Some fields</option><option value="invalid">Missing required fields</option></select>
         <select value={excluded} onChange={(e) => { setExcluded(e.target.value as typeof excluded); setOffset(0); }} aria-label="Excluded">
-          <option value="false">In the sheet</option><option value="true">Excluded</option><option value="">All rows</option></select>
+          {where
+            ? <><option value="false">Only {where} (the sheet)</option><option value="">All rows, {where} first</option>
+              <option value="true">Outside {where} or not confirmed</option></>
+            : <><option value="false">In the sheet</option><option value="true">Excluded</option><option value="">All rows</option></>}</select>
         <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort">
           <option value="quality">Best quality first</option><option value="-quality">Worst quality first</option>
           <option value="created">Oldest first</option><option value="updated">Recently edited</option></select>
       </div>
       <div className="table-wrap">
         <table className="records">
-          <thead><tr><th>Status</th>{fields.map((f) => <th key={f.name}>{f.label || f.name}</th>)}<th className="num">Quality</th></tr></thead>
+          <thead><tr><th>Status</th>{fields.map((f) => <th key={f.name}>{f.label || f.name}</th>)}{showCountry && <th>Country</th>}<th className="num">Quality</th></tr></thead>
           <tbody>{records.data?.items.map((r) => (
             <tr key={r.id} onClick={() => setOpen(r.id)} className={r.excluded ? "excluded clickable" : "clickable"}>
               <td><Badge value={r.status} />{r.user_edited && <span className="small muted"> edited</span>}</td>
               {fields.map((f) => <td key={f.name} className="cell">{display(r.data[f.name])}</td>)}
+              {showCountry && <td className="nowrap">{countryCell(byRecord.get(r.id), where)}</td>}
               <td className="num mono">{Math.round(r.quality_score * 100)}%</td>
             </tr>))}
           </tbody>

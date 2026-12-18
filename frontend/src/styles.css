@@ -975,3 +975,4 @@ button.wide { width: 100%; }
   background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
 .replay-go.live { background: var(--ok-soft); color: var(--ok); }
 @media (max-width: 700px) { .replay-item { grid-template-columns: 1fr auto; } .replay-item .badge { display: none; } }
+.records td.nowrap { white-space: nowrap; }
