@@ -4,7 +4,9 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { buildEarth, earthLines, focusDots, siteDot, type Earth } from "./earth";
+import { TLD_TO_ISO } from "./cc";
 import { fineDots } from "./fine";
+import { focusOutline } from "./outline";
 
 // The research globe (see DESIGN.md). Everything the worker does lands on it:
 //   search  -> the source's satellite flashes and fires beams at the ground, a scan ring sweeps the globe
@@ -171,6 +173,10 @@ export class GlobeScene {
   private bloom: UnrealBloomPass;
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
+  // Brahman is drawn in its own pass on top of the earth, placed each frame so that it keeps the size and spot
+  // on screen it has in the wide shot, however close the camera moves in on a small country.
+  private moonScene = new THREE.Scene();
+  private refCam = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
   private earthGroup = new THREE.Group();
   private earth: Earth;
   private uniforms = { uTime: { value: 0 }, uBeam: { value: 0 }, uPulse: { value: -10 }, uPixel: { value: 1 }, uHeight: { value: 800 }, uDotScale: { value: 1 } };
@@ -189,6 +195,17 @@ export class GlobeScene {
   private fine: Float32Array | null = null;
   private fineGen = 0;
   private finePts: THREE.Points | null = null;
+  // Bright borders and names of the target countries (so neighbours in a Europe question stay apart).
+  private outlineGen = 0;
+  private outline: THREE.LineSegments | null = null;
+  private outlineMat = new THREE.LineBasicMaterial({ color: 0xffb08a, transparent: true, opacity: 0.55, depthWrite: false });
+  private countryNames: { el: HTMLDivElement; local: THREE.Vector3; iso: number }[] = [];
+  // Countries where the run has found a company; only these get their name on the globe (Ronak, 2026-12-18).
+  private named = new Set<number>();
+  // Where companies are, when the run has settled it (website host -> two-letter code); otherwise the site's
+  // country-code domain (.de, .co.uk) is the only clue.
+  private places = new Map<string, string>();
+  private fineBy = new Map<number, number[]>();
   private dotSize!: THREE.BufferAttribute;
   private arcs: Arc[] = [];
   private headPos: THREE.BufferAttribute;
@@ -501,7 +518,7 @@ export class GlobeScene {
     this.moonSpin.rotation.set(0.42, 0, 0.18);
     this.moon.add(this.moonSpin, bRim, bHalo);
     this.moon.scale.setScalar(this.moonRadius);
-    this.scene.add(this.moon);
+    this.moonScene.add(this.moon);
     this.moonLabel = this.makeLabel("moon", "Brahman");
     this.setMoon(null);
     // Only the run page has a Brahman to show; the public pages' decorative globes leave the moon out.
@@ -509,6 +526,10 @@ export class GlobeScene {
 
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+    const moonPass = new RenderPass(this.moonScene, this.camera);
+    moonPass.clear = false;
+    moonPass.clearDepth = true;
+    this.composer.addPass(moonPass);
     this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.5, 0.2, 0.6);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
@@ -544,7 +565,11 @@ export class GlobeScene {
       this.aim = this.focusAim = this.rotationFacing(c);
       // Small countries (the UK, most of Europe) get a close shot that fills the view; big ones stay wide.
       const want = 0.13 + spread * 2.4;
-      this.zoom = Math.max(0.27, Math.min(1, want));
+      // Wider targets (a continent, the US, India): close enough that their edge sits at about 70% of the
+      // half-height of the view (32 degree lens), instead of the whole globe.
+      const aspect = this.camera.aspect || 1;
+      const fit = (Math.cos(spread) + Math.sin(spread) / (0.7 * Math.tan((16 * Math.PI) / 180) * Math.min(1, aspect))) / this.distance;
+      this.zoom = Math.max(0.27, Math.min(1, want, fit));
       // Tiny countries (the Netherlands, Switzerland, Belgium) would need the camera inside the globe; a longer
       // lens brings them the rest of the way.
       this.lens = Math.max(0.45, Math.min(1, want / 0.27));
@@ -555,9 +580,29 @@ export class GlobeScene {
       this.lens = 1;
     }
     this.setFine(alpha2);
+    this.setOutline(alpha2);
     this.replaceSites();
     this.paintDots();
     this.render();
+  }
+
+  private setOutline(alpha2: string[]) {
+    const gen = ++this.outlineGen;
+    if (this.outline) { this.earthGroup.remove(this.outline); this.outline.geometry.dispose(); this.outline = null; }
+    for (const n of this.countryNames) n.el.remove();
+    this.countryNames = [];
+    if (!this.focus.size || this.horizon != null || this.demo) return;
+    focusOutline(alpha2).then(({ segments, names }) => {
+      if (gen !== this.outlineGen) return;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(segments, 3));
+      this.outline = new THREE.LineSegments(g, this.outlineMat);
+      this.earthGroup.add(this.outline);
+      {
+        this.countryNames = names.map((n) => ({ el: this.makeLabel("country", n.name), local: new THREE.Vector3(...n.pos), iso: n.iso }));
+      }
+      if (!this.frame && this.composer) this.render();
+    }).catch(() => {});
   }
 
   // A finished run (not a replay) gets the slow closing orbit instead of the working shots.
@@ -571,14 +616,16 @@ export class GlobeScene {
     const gen = ++this.fineGen;
     if (this.finePts) { this.earthGroup.remove(this.finePts); this.finePts.geometry.dispose(); this.finePts = null; }
     this.fine = null;
+    this.fineBy.clear();
     const sizes = this.dotSize.array as Float32Array;
     for (let i = 0; i < sizes.length; i++) sizes[i] = this.earth.country[i] >= 0 ? 2.2 : 0.65;
     this.dotSize.needsUpdate = true;
     if (!this.focus.size || this.zoom >= 0.7 || this.horizon != null || this.demo) return;
     const density = (this.earth.country.length / (this.zoom * this.zoom * this.lens * this.lens)) * 1.1;
-    fineDots(alpha2, density).then((pts) => {
+    fineDots(alpha2, density).then(({ pts, iso }) => {
       if (gen !== this.fineGen || !pts.length) return;
       this.fine = pts;
+      iso.forEach((c, k) => { if (!this.fineBy.has(c)) this.fineBy.set(c, []); this.fineBy.get(c)!.push(k); });
       const n = pts.length / 3;
       const g = new THREE.BufferGeometry();
       g.setAttribute("position", new THREE.BufferAttribute(pts, 3));
@@ -638,6 +685,7 @@ export class GlobeScene {
     }
     this.sitePos.needsUpdate = true;
     this.pillarGeo.setDrawRange(0, this.pillars * 2);
+    this.renameCountries();
   }
 
   private pillar(site: string, dot: number) {
@@ -749,7 +797,13 @@ export class GlobeScene {
 
   render() {
     if (this.useBloom) this.composer.render();
-    else this.renderer.render(this.scene, this.camera);
+    else {
+      this.renderer.render(this.scene, this.camera);
+      this.renderer.autoClear = false;
+      this.renderer.clearDepth();
+      this.renderer.render(this.moonScene, this.camera);
+      this.renderer.autoClear = true;
+    }
     this.placeLabels();
   }
 
@@ -798,10 +852,39 @@ export class GlobeScene {
   }
   // Where a site sits: as siteDot, but inside a small target country on its fine grid, so sites spread across
   // the country instead of stacking on its few coarse dots.
+  // The country a site is in, when known: settled by the run, else its country-code domain.
+  private siteIso(site: string): number | undefined {
+    const host = site.toLowerCase().replace(/^www\./, "");
+    const cc = this.places.get(host) ?? host.split(".").pop() ?? "";
+    return TLD_TO_ISO[cc.toLowerCase()];
+  }
+
   private pickDot(site: string) {
-    const d = siteDot(this.earth, site, this.focusList);
+    const iso = this.siteIso(site);
+    const own = iso !== undefined ? this.earth.byCountry.get(iso) : undefined;
+    const d = own?.length ? own[Math.floor(hashOf(site) * own.length)] : siteDot(this.earth, site, this.focusList);
     if (!this.fine || !this.fine.length || !this.focus.has(d)) return d;
-    return this.earth.country.length + Math.floor(hashOf(site + "#fine") * (this.fine.length / 3));
+    // On the fine grid, stay inside the same country: a German site never lands in the UK.
+    const c = this.earth.country[d];
+    const pool = c >= 0 ? this.fineBy.get(this.earth.ids[c]) : undefined;
+    if (!pool?.length) return d;
+    return this.earth.country.length + pool[Math.floor(hashOf(site + "#fine") * pool.length)];
+  }
+
+  // Run-settled company countries (finished runs): sites move onto their real country and it gets named.
+  setPlaces(places: Record<string, string>) {
+    this.places = new Map(Object.entries(places).map(([h, c]) => [h.toLowerCase().replace(/^www\./, ""), c]));
+    this.replaceSites();
+    if (!this.frame && this.composer) this.render();
+  }
+
+  private renameCountries() {
+    this.named.clear();
+    for (const [site, s] of this.sites) {
+      if (s.state !== "kept") continue;
+      const iso = this.siteIso(site);
+      if (iso !== undefined) this.named.add(iso);
+    }
   }
 
   private light(site: string, state: SiteState, fx: boolean) {
@@ -820,8 +903,10 @@ export class GlobeScene {
     } else if (RANK[state] < RANK[s.state]) {
       return s;
     }
-    if (state === "kept" && s.state !== "kept") this.pillar(site, s.dot);
+    const nowKept = state === "kept" && s.state !== "kept";
+    if (nowKept) this.pillar(site, s.dot);
     s.state = state;
+    if (nowKept) this.renameCountries();
     const col = new THREE.Color(state === "kept" ? STAGE.kept : state === "dropped" ? STAGE.dropped : state === "bad" ? STAGE.bad : STAGE.seen);
     this.siteColor.setXYZ(s.i, col.r, col.g, col.b);
     this.siteSize.setX(s.i, state === "kept" ? 8 : state === "seen" ? 5 : 3.6);
@@ -923,8 +1008,28 @@ export class GlobeScene {
       el.style.transform = `translate(${((p.x + 1) / 2) * w}px, ${((1 - p.y) / 2) * h}px)`;
       el.style.opacity = show ? String(opacity) : "0";
     };
-    // Under the moon, clear of its disc.
-    if (this.moon.visible) put(this.moonLabel, this.moon.position.clone().add(new THREE.Vector3(0, -this.moonRadius * this.moonShrink * 1.75, 0)), true, 1);
+    // Wide stages: above the planet, where the legend along the bottom can't run into it. Narrow ones: under it,
+    // since the earth sits above.
+    if (this.moon.visible) {
+      const r = this.moon.scale.x;
+      const above = this.moonShrink === 1 && this.framed;
+      put(this.moonLabel, this.moon.position.clone().add(new THREE.Vector3(0, above ? r * 1.3 : -r * 1.75, 0)), true, 1);
+      this.moonLabel.classList.toggle("above", above);
+    }
+    // Country names, biggest country first; a name that would sit on top of one already shown waits its turn.
+    const taken: [number, number, number][] = [];
+    for (const n of this.countryNames) {
+      if (!this.named.has(n.iso)) { n.el.style.opacity = "0"; continue; }
+      const wp = this.earthGroup.localToWorld(n.local.clone());
+      const facing = wp.clone().normalize().dot(camDir);
+      const p = this.tmp.copy(wp).project(this.camera);
+      const x = ((p.x + 1) / 2) * w, y = ((1 - p.y) / 2) * h, half = n.el.offsetWidth / 2 + 6;
+      const clash = taken.some(([tx, ty, th]) => Math.abs(tx - x) < th + half && Math.abs(ty - y) < 16);
+      const show = this.named.has(n.iso) && facing > 0.2 && !clash;
+      if (show) taken.push([x, y, half]);
+      n.el.style.transform = `translate(${x}px, ${y}px)`;
+      n.el.style.opacity = show ? String(Math.min(1, (facing - 0.2) * 4)) : "0";
+    }
     for (const sat of this.satellites.values()) {
       const wp = sat.node.getWorldPosition(new THREE.Vector3());
       const behind = wp.clone().normalize().dot(camDir) < -0.2 && wp.length() < 2;
@@ -1009,7 +1114,7 @@ export class GlobeScene {
     this.moonFlash = Math.max(0, this.moonFlash - dt * 1.2);
     this.moonUni.uFlash.value = this.moonFlash;
     this.moonUni.uUsed.value += ((this.moonUsed ? 1 : 0) - this.moonUni.uUsed.value) * (1 - Math.exp(-dt * 2));
-    this.moon.position.set(this.moonBase.x, this.moonBase.y + Math.sin(t * 0.35) * 0.02, this.moonBase.z);
+    this.placeMoon(t);
     this.moonUni.uCenter.value.copy(this.moon.position);
     this.moonSpin.rotation.y += dt * 0.05;
     // The atmosphere warms from a cool grey-blue to gold as Brahman proves more of what it supplied.
@@ -1073,6 +1178,34 @@ export class GlobeScene {
     this.render();
     this.schedule();
   };
+
+  // Where Brahman would appear in the wide shot (the same camera, pulled back to zoom 1 with the normal lens),
+  // then the same screen spot and size from the real camera, nearer to it so it stays in front of the earth.
+  private placeMoon(t: number) {
+    const base = this.tmp.set(this.moonBase.x, this.moonBase.y + Math.sin(t * 0.35) * 0.02, this.moonBase.z);
+    const size = this.moonRadius * this.moonShrink;
+    const k = Math.min(1, this.zoomNow);
+    if (k > 0.98 && this.lens > 0.98) { this.moon.position.copy(base); this.moon.scale.setScalar(size); return; }
+    this.camera.updateMatrixWorld();
+    // The wide shot's camera: the director's current angles at zoom 1, looking at the globe's centre.
+    this.refCam.copy(this.camera);
+    const look = new THREE.Vector3(0, 0.08, 0);
+    const tilt = this.cine ? new THREE.Euler(-this.cam.pitch, this.cam.yaw, 0) : new THREE.Euler();
+    this.refCam.position.set(0, 0.25 - look.y, this.distance * (this.cine ? this.cam.zoom : 1)).applyEuler(tilt).add(look);
+    this.refCam.up.set(0, 1, 0);
+    this.refCam.lookAt(look);
+    if (this.cine) this.refCam.rotateZ(this.cam.roll);
+    this.refCam.fov = this.cine ? this.cam.fov : 32;
+    this.refCam.updateProjectionMatrix();
+    this.refCam.updateMatrixWorld();
+    const refDepth = base.distanceTo(this.refCam.position);
+    const ndc = base.clone().project(this.refCam);
+    const dir = new THREE.Vector3(ndc.x, ndc.y, 0.5).unproject(this.camera).sub(this.camera.position).normalize();
+    const depth = refDepth * k;
+    this.moon.position.copy(this.camera.position).addScaledVector(dir, depth);
+    const half = (deg: number) => Math.tan((deg * Math.PI) / 360);
+    this.moon.scale.setScalar((size * depth * half(this.camera.fov)) / (refDepth * half(this.refCam.fov)));
+  }
 
   // The director: choose the shot, ease the camera toward it, and place the camera.
   private direct(t: number, dt: number) {

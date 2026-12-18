@@ -1,0 +1,24 @@
+// The countries each region of a question covers. Mirrors REGION_COUNTRIES in backend/app/discovery/providers.py,
+// which decides where the search looks, so the globe lights up exactly the countries the run searches.
+export const REGION_COUNTRIES: Record<string, string[]> = {
+  europe: ["GB", "DE", "FR", "ES", "IT", "NL", "BE", "SE", "NO", "DK", "FI", "PL", "IE", "CH", "AT", "PT", "EE",
+    "LU", "CZ", "HU", "GR", "RO"],
+  north_america: ["US", "CA", "MX"],
+  asia: ["IN", "JP", "CN", "KR", "TW", "SG", "HK", "AE", "IL", "ID", "MY", "TH", "VN", "PH"],
+  africa: ["ZA", "NG", "EG", "KE", "MA"],
+  south_america: ["BR", "AR", "CL", "CO", "PE"],
+  oceania: ["AU", "NZ"],
+};
+
+const REGION_NAMES: Record<string, string> = { europe: "Europe", north_america: "North America", asia: "Asia",
+  africa: "Africa", south_america: "South America", oceania: "Oceania" };
+
+// Where a question points the globe: its countries when it names any (they win over a region, as in the search),
+// else every country of its region. The label is what the legend shows.
+export function questionFocus(d: { countries?: string[] | null; region?: string | null } | undefined) {
+  const countries = d?.countries ?? [];
+  if (countries.length) return { countries, label: countries.join(", ") };
+  const region = d?.region ?? "";
+  const list = REGION_COUNTRIES[region] ?? [];
+  return { countries: list, label: list.length ? `${REGION_NAMES[region] ?? region} · ${list.length} countries searched` : "" };
+}

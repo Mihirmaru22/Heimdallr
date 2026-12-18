@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, display, type CompanyRow, type CrawlUrl, type ExportRow, type Job, type Page, type Progress,
@@ -10,6 +10,7 @@ import Research, { type ResearchStat } from "../components/Research";
 import { useActivity } from "../useActivity";
 import { useReplay } from "../useReplay";
 import { Download, Play, Retry, Stop } from "../components/icons";
+import { questionFocus } from "../geo/regions";
 
 const URL_STATUSES = ["", "queued", "fetched", "skipped", "blocked_robots", "blocked_policy", "failed", "dead"];
 type Tab = "records" | "companies" | "activity" | "urls";
@@ -50,6 +51,18 @@ export default function JobPage({ orgId }: { orgId: string }) {
 
   const cancel = useMutation({ mutationFn: () => api.post(`${base}/jobs/${jobId}/cancel`), onSuccess: () => qc.invalidateQueries() });
   const retry = useMutation({ mutationFn: () => api.post(`${base}/jobs/${jobId}/retry`), onSuccess: () => qc.invalidateQueries() });
+  const focus = useMemo(() => questionFocus(schema.data?.spec.discovery), [schema.data]);
+  // Once a run ends it settles where each company is; the globe puts their sites there and names the country.
+  const settled = useQuery({ queryKey: ["companies", jobId, "places", terminal], enabled: terminal,
+    queryFn: () => api.get<Page<CompanyRow>>(`${base}/jobs/${jobId}/companies?limit=1000`) });
+  const places = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const co of settled.data?.items ?? []) {
+      if (!co.website || !co.country) continue;
+      try { out[new URL(co.website.includes("://") ? co.website : `https://${co.website}`).hostname] = co.country; } catch { /* not a URL */ }
+    }
+    return out;
+  }, [settled.data]);
   const c = progress.data?.counters ?? {};
   const state = progress.data?.state ?? "…";
   const rows = progress.data?.records ?? 0;
@@ -85,7 +98,7 @@ export default function JobPage({ orgId }: { orgId: string }) {
       <Research key={replaying ? `replay-${replayKey}` : "run"} lines={replay?.lines ?? activity.lines} live={!terminal} state={state} crumbs={crumbs} actions={actions}
         replay={replay ? { now: replay.now, speed: replay.speed, progress: replay.progress, recordedMs: replay.recordedMs, replayMs: replay.replayMs } : null}
         title={schema.data?.spec.title || project.data?.name || "Research run"} question={schema.data?.nl_request}
-        elapsed={progress.data?.elapsed_seconds ?? null} createdAt={job.data?.created_at ?? null} focus={schema.data?.spec.discovery.countries ?? []}
+        elapsed={progress.data?.elapsed_seconds ?? null} createdAt={job.data?.created_at ?? null} focus={focus.countries} focusLabel={focus.label} places={places}
         stats={replay ? [] : stats} summary={`${rows.toLocaleString()} row${rows === 1 ? "" : "s"}, ${(progress.data?.valid_records ?? 0).toLocaleString()} with every field, from ${(c.fetched ?? 0).toLocaleString()} pages read.`} />
       {progress.data?.error && <div className="error" role="alert"><strong>{progress.data.error}</strong></div>}
       <ErrorBox error={cancel.error || retry.error} />
