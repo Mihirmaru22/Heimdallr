@@ -242,6 +242,11 @@ def group_companies(evidence: list[dict[str, Any]], facts: list[dict[str, Any]],
         if f["kind"] == "website" and f["value"]:
             c.website = c.website or f["value"]
         c.facts.append(f)
+    for c in companies.values():
+        # The crawler found the address is another organisation's (it redirects to a site without the name).
+        if any(f["kind"] == "website" and not f["value"] and f["by"] == "crawler"
+               and f["site"] == registered_domain(c.website) for f in c.facts):
+            c.website = ""
     for r in records:
         site = registered_domain(str(r.data.get("website_url") or "")) or (r.source_urls[0] if r.source_urls else "")
         c = get(registered_domain(site) or site)

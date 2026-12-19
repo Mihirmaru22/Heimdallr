@@ -49,7 +49,7 @@ from app.discovery.relevance import (
     unreadable,
 )
 from app.discovery.sitecheck import SiteChecker
-from app.discovery.websites import WebsiteFinder, site_name
+from app.discovery.websites import WebsiteFinder, domain_fits, site_name
 from app.evidence.judge import proof_confidence
 from app.evidence.site import SiteProof
 from app.extract.deterministic import (
@@ -947,7 +947,19 @@ class CrawlRunner:
                 self._finish(row.id, UrlStatus.skipped, f"redirected outside the crawl scope to {host_of(final)}")
                 return
             # A company's listed homepage that moved to its current domain (volkswagen.de ->
-            # volkswagen-group.com, bosch.de -> bosch.com) is the same company: crawl it there.
+            # volkswagen-group.com, bosch.de -> bosch.com) is the same company: crawl it there. But an address
+            # carrying the company's name that sends visitors to a site that does not is another organisation's
+            # brand page (MOLA, the London archaeology practice: en.mola.eu is Metsä's paper-towel brand and moves
+            # to metsagroup.com, which was then read as MOLA's own site, 2026-12-19).
+            named = str((row.hint or {}).get("company_name") or "")
+            if named and domain_fits(site, named) and not domain_fits(moved_to, named):
+                why = f"{site} redirects to {moved_to}, which does not carry the name {named!r}: another organisation"
+                self.fact(site, named, "website", "", why, final, "crawler")
+                self.save_facts()
+                self.allowed_sites.discard(site)
+                self._finish(row.id, UrlStatus.skipped, why)
+                self.note("dropped", f"Dropped {site}: {why}", final)
+                return
             self.allowed_sites.add(moved_to)
             self.note("queued", f"{site} moved to {moved_to}; reading it there", final)
             site = moved_to

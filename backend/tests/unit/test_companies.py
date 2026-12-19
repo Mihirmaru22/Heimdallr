@@ -134,3 +134,11 @@ def test_the_row_links_the_page_about_the_company_before_a_listing():
     c = one([listing, story])
     _status, _reasons, details = decide(c, spec(countries=[]))
     assert details["proof_url"] == "https://www.oracle.com/customers/bsi/"
+
+
+def test_an_address_the_crawler_found_to_be_another_organisations_is_not_the_website():
+    # MOLA (job 7a957f2c): en.mola.eu redirects to metsagroup.com, Metsä's paper-towel brand.
+    c = one([proof("MOLA", website="http://en.mola.eu/")],
+            [fact("mola.eu", "website", "", by="crawler", company="MOLA",
+                  detail="mola.eu redirects to metsagroup.com, which does not carry the name 'MOLA'")])
+    assert c.website == ""
