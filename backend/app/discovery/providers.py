@@ -24,6 +24,7 @@ from app.config import get_settings
 from app.crawl.urlnorm import normalize_url, registered_domain
 from app.search import SearchError, SearchHub
 from app.spec.models import ExtractionSpec
+from app.spec.regions import REGION_COUNTRIES
 
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 WIKIDATA_SPARQL = "https://query.wikidata.org/sparql"
@@ -46,15 +47,13 @@ COUNTRY_QIDS = {
     "CO": ("Q739", "Colombia"), "PE": ("Q419", "Peru"), "ZA": ("Q258", "South Africa"), "NG": ("Q1033", "Nigeria"),
     "EG": ("Q79", "Egypt"), "KE": ("Q114", "Kenya"), "MA": ("Q1028", "Morocco"), "AU": ("Q408", "Australia"),
     "NZ": ("Q664", "New Zealand"),
-}
-REGION_COUNTRIES = {
-    "europe": ["GB", "DE", "FR", "ES", "IT", "NL", "BE", "SE", "NO", "DK", "FI", "PL", "IE", "CH", "AT", "PT", "EE",
-               "LU", "CZ", "HU", "GR", "RO"],
-    "north_america": ["US", "CA", "MX"],
-    "asia": ["IN", "JP", "CN", "KR", "TW", "SG", "HK", "AE", "IL", "ID", "MY", "TH", "VN", "PH"],
-    "africa": ["ZA", "NG", "EG", "KE", "MA"],
-    "south_america": ["BR", "AR", "CL", "CO", "PE"],
-    "oceania": ["AU", "NZ"],
+    "RU": ("Q159", "Russia"), "UA": ("Q212", "Ukraine"), "SK": ("Q214", "Slovakia"), "BG": ("Q219", "Bulgaria"),
+    "HR": ("Q224", "Croatia"), "LT": ("Q37", "Lithuania"), "SI": ("Q215", "Slovenia"), "RS": ("Q403", "Serbia"),
+    "LV": ("Q211", "Latvia"), "BY": ("Q184", "Belarus"), "CY": ("Q229", "Cyprus"), "IS": ("Q189", "Iceland"),
+    "BA": ("Q225", "Bosnia and Herzegovina"), "AL": ("Q222", "Albania"), "MT": ("Q233", "Malta"),
+    "MK": ("Q221", "North Macedonia"), "MD": ("Q217", "Moldova"), "ME": ("Q236", "Montenegro"),
+    "MC": ("Q235", "Monaco"), "LI": ("Q347", "Liechtenstein"), "AD": ("Q228", "Andorra"),
+    "SM": ("Q238", "San Marino"), "VA": ("Q237", "Vatican City"),
 }
 # business, enterprise, company, public company, organization: used when no industry narrows the search.
 ORG_CLASSES = ["Q4830453", "Q6881511", "Q783794", "Q891723", "Q43229"]

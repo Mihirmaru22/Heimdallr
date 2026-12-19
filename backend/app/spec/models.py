@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.spec.regions import REGION_COUNTRIES, REGION_LABELS
+
 FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 MAX_FIELDS = 50
 RESERVED = {"id", "org_id", "job_id", "source_urls", "excluded", "status"}
@@ -143,6 +145,16 @@ class DiscoverySettings(BaseModel):
             out.append(code)
         return list(dict.fromkeys(out))
     region: Literal["europe", "north_america", "asia", "africa", "south_america", "oceania"] | None = None
+
+    @property
+    def target_countries(self) -> list[str]:
+        """The countries a row must be in: those asked for, else every country of the region asked for."""
+        return list(self.countries) or list(REGION_COUNTRIES.get(self.region or "", []))
+
+    @property
+    def place_label(self) -> str:
+        """How messages name where rows must be: the countries asked for, else the region ("Europe")."""
+        return ", ".join(self.countries) or REGION_LABELS.get(self.region or "", "")
     keywords: list[str] = Field(default_factory=list, max_length=10)
     max_results: int = Field(default=50, ge=1, le=1000)
     # A technology the companies must use ("Teamcenter"), with other names it goes by ("TcPLM"); found with

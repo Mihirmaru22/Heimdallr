@@ -166,7 +166,7 @@ class VendorArchiveProvider(CaseStudiesProvider):
         """The place written out, for the website lookup; this source makes no context searches."""
         from app.discovery.providers import COUNTRY_QIDS
 
-        places = [COUNTRY_QIDS.get(c, ("", c))[1] for c in d.countries]
+        places = [COUNTRY_QIDS.get(c, ("", c))[1] for c in d.countries] or [p for p in [d.place_label] if p]
         self.place = places[0] if len(places) == 1 else ""
         return []
 

@@ -127,3 +127,22 @@ def test_addresses_in_several_countries_do_not_say_where_the_headquarters_is():
         None, "structured addresses in several countries: GB on https://acme.com/contact; US on https://acme.com/about")
     assert pages_country([home, page("/contact", "GB"), page("/legal", "GB")]) == (
         "GB", "structured address on https://acme.com/contact, https://acme.com/legal")
+
+
+def test_a_region_is_a_hard_country_limit_like_a_list_of_countries():
+    # "companies in Europe" (Oracle APEX run, 2026-12-17): the region alone set no country filter, so 27 of 49 rows
+    # were in the US, India and Brazil.
+    spec = _spec(region="europe")
+    assert "SK" in spec.discovery.target_countries and "US" not in spec.discovery.target_countries
+    us = '{"@type": "Organization", "address": {"addressCountry": "United States"}}'
+    why = outside_countries_reason(_doc("https://acme.com/", "<p>x</p>", us), spec, "searxng", {})
+    assert why and "US" in why and "Europe" in why
+    assert outside_countries_reason(_doc("https://acme.sk/", "<p>x</p>"), spec, "searxng", {}) is None
+    assert "Europe" in outside_countries_reason(_doc("https://acme.com/", "<p>x</p>"), spec, "searxng", {})
+    # countries named win over the region; neither: nothing is checked
+    assert _spec(region="europe", countries=["DE"]).discovery.target_countries == ["DE"]
+    assert outside_countries_reason(_doc("https://acme.com/", "<p>x</p>", us), _spec(), "searxng", {}) is None
+
+
+def test_a_eu_domain_names_no_country():
+    assert site_country(_doc("https://novatech.eu/", "<p>x</p>")) is None

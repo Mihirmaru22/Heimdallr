@@ -20,7 +20,6 @@ from app.config import get_settings
 from app.crawl.urlnorm import normalize_url, registered_domain
 from app.discovery.providers import (
     COUNTRY_QIDS,
-    REGION_COUNTRIES,
     WIKIDATA_API,
     DiscoveryError,
     DiscoveryResult,
@@ -135,7 +134,7 @@ class GleifProvider:
         d = spec.discovery
         if not d.industry:
             raise DiscoveryError("GLEIF discovery needs an industry (it searches company names for it)")
-        countries = d.countries or REGION_COUNTRIES.get(d.region or "", [])
+        countries = d.target_countries
         client = self.client or httpx.AsyncClient(timeout=30, headers={"User-Agent": get_settings().user_agent})
         try:
             entities: dict[str, dict[str, Any]] = {}
