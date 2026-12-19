@@ -31,8 +31,9 @@ INDUSTRY_WORDS = {
     "defense": ["defense", "military", "armed forces"], "aerospace": ["aerospace", "aircraft", "aviation"],
 }
 STOP = {"and", "the", "for", "companies", "company", "industry", "sector", "firms", "startups", "services"}
-# Country-code domains that are used worldwide as generic names and say nothing about location.
-GENERIC_CCTLDS = {"io", "ai", "co", "me", "tv", "ly", "fm", "gg", "sh", "so", "to", "cc", "ws", "app", "dev"}
+# Country-code domains that are used worldwide as generic names and say nothing about location. ".eu" names no
+# one country (novatech.eu was read as country "EU", outside Europe, 2026-12-19): its pages decide.
+GENERIC_CCTLDS = {"io", "ai", "co", "me", "tv", "ly", "fm", "gg", "sh", "so", "to", "cc", "ws", "app", "dev", "eu"}
 CCTLD_TO_ISO = {"uk": "GB"}
 COUNTRY_NAMES = {"united states": "US", "usa": "US", "us": "US", "united kingdom": "GB", "uk": "GB",
                  "great britain": "GB", "germany": "DE", "deutschland": "DE", "france": "FR", "italy": "IT",

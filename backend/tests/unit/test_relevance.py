@@ -142,3 +142,7 @@ def test_a_region_is_a_hard_country_limit_like_a_list_of_countries():
     # countries named win over the region; neither: nothing is checked
     assert _spec(region="europe", countries=["DE"]).discovery.target_countries == ["DE"]
     assert outside_countries_reason(_doc("https://acme.com/", "<p>x</p>", us), _spec(), "searxng", {}) is None
+
+
+def test_a_eu_domain_names_no_country():
+    assert site_country(_doc("https://novatech.eu/", "<p>x</p>")) is None
