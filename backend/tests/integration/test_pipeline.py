@@ -534,3 +534,29 @@ def test_a_site_with_addresses_in_two_countries_is_left_out_as_not_confirmed(db_
         "country not confirmed: could not confirm it is based in GB: structured addresses in several countries: "
         f"US on {url('westwind.test', '/contact.html')}; GB on {url('westwind.test', '/about.html')}")
     assert records(job_id, org_id) == []
+
+
+def test_a_leftover_only_source_takes_no_share_from_the_sources_before_it(db_clean, crawl_env, monkeypatch):
+    # company_search with no industry held a share of the hour: case studies read 31 pages instead of 142
+    # (Windchill US, 2026-12-09). It now reads only in the time the others leave.
+    import time as _time
+
+    from app.crawl import runner
+
+    seen = {}
+
+    class Reader:
+        def __init__(self, name, leftover=False):
+            self.name, self.deadline, self.leftover_only = name, None, leftover
+
+        async def discover(self, spec):
+            seen[self.name] = self.deadline - _time.monotonic()
+            return []
+
+    monkeypatch.setattr(runner, "providers_for", lambda spec: [
+        Reader("case_studies"), Reader("company_search", leftover=True)])
+    job_id, _org = make_job([], discovery={"providers": ["case_studies", "company_search"], "technology": "X",
+                                           "countries": ["US"], "read_budget_minutes": 60})
+    pipeline.run_job(job_id, resolver=crawl_env["resolver"])
+    assert seen["case_studies"] > 59 * 60  # the whole hour, not half of it
+    assert seen["company_search"] > 59 * 60  # what case studies left (it read nothing here)
