@@ -181,7 +181,8 @@ class CaseStudiesProvider:
         self.meta: dict[str, tuple[str, str]] = {}  # url -> (title, snippet) search gave
         self.order: dict[str, int] = {}  # url -> when search first gave it
         self.resolver = None  # the job's EntityResolver (set by the crawler, so names are matched once per job)
-        self.countries: list[str] = []  # the countries asked for (ISO), set in discover()
+        self.countries: list[str] = []  # the countries asked for (ISO), or the region's; set in discover()
+        self.where = ""  # how messages name them ("GB" or "Europe")
         # site -> product sentence -> pages of that site it was on, this job only: a sentence on several pages of
         # one site is its navigation (a sidebar of other case studies), not what any one page says.
         self.site_sentences: dict[str, dict[str, set[str]]] = {}
@@ -327,7 +328,7 @@ class CaseStudiesProvider:
         for f in self.facts:
             if f["kind"] == "country" and f["value"] and f["company"].casefold() == key \
                     and f["value"] not in self.countries:
-                return f"{company} is in {f['value']} ({f['by']}), not in {', '.join(self.countries)}"
+                return f"{company} is in {f['value']} ({f['by']}), not in {self.where}"
         return ""
 
     def _page_elsewhere(self, url: str) -> str:
@@ -354,18 +355,18 @@ class CaseStudiesProvider:
         asked for (a UK question once spent its reading on US and Australian companies a page happened to name).
         Where it is comes from what the proof page itself
         said, else from a registry, matched once per job; unknown counts as deliverable."""
-        if not d.countries:
+        if not d.target_countries:
             return True
         said = next((f["value"] for f in self.facts if f["kind"] == "country" and f["company"] == row["company"]
                      and f["value"]), "")
         if said:
-            return said in d.countries
+            return said in d.target_countries
         from app.discovery.entities import EntityResolver, resolution_facts
 
         self.resolver = self.resolver or EntityResolver(client)
         res = await self.resolver.resolve(row["company"])
         self.facts += resolution_facts(row["company"], "", res)
-        if res.country and res.country not in d.countries:
+        if res.country and res.country not in d.target_countries:
             self._say("skipped", f"{row['company']} is not counted: {res.by} places it in {res.country}")
             return False
         return True
@@ -390,7 +391,7 @@ class CaseStudiesProvider:
         if self.fetch_page is None:
             raise DiscoveryError(f"{self.what} are read by the crawler; skipped outside a crawl")
         product = product_for(d.technology, d.technology_aliases)
-        self.countries = list(d.countries)
+        self.countries, self.where = d.target_countries, d.place_label
         client = self.client or httpx.AsyncClient(timeout=30, headers={"User-Agent": get_settings().user_agent})
         users: dict[str, dict[str, Any]] = {}
         elsewhere = 0
@@ -582,7 +583,7 @@ class CaseStudiesProvider:
                     wake.clear()
                     await wake.wait()
                     continue
-                pending.sort(key=lambda u: self.rank(u, product, d.countries))
+                pending.sort(key=lambda u: self.rank(u, product, self.countries))
                 url = pending.pop(0)
                 key, host = candidate_key(url), registered_domain(url) or ""
                 if key in seen_keys:
@@ -659,7 +660,7 @@ class CaseStudiesProvider:
 
         # Each country's standard name from the country table ("United Kingdom"), not whichever spelling the
         # question parser last lists for it ("Britain" was searched for GB, a weak term).
-        places = [COUNTRY_QIDS.get(c, ("", c))[1] for c in d.countries]
+        places = [COUNTRY_QIDS.get(c, ("", c))[1] for c in d.countries] or [p for p in [d.place_label] if p]
         industry = (d.industry or "").strip()
         self.place = places[0] if len(places) == 1 else ""
         name = ([n for n in product.names if len(n) > 4] or product.names)[0]

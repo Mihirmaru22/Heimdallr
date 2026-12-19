@@ -49,7 +49,7 @@ from app.discovery.relevance import (
     unreadable,
 )
 from app.discovery.sitecheck import SiteChecker
-from app.discovery.websites import WebsiteFinder, site_name
+from app.discovery.websites import WebsiteFinder, domain_fits, site_name
 from app.evidence.judge import proof_confidence
 from app.evidence.site import SiteProof
 from app.extract.deterministic import (
@@ -227,7 +227,7 @@ class CrawlRunner:
         what = " ".join(x for x in (d.industry, "companies" if d.industry else "") if x) or "companies"
         if d.technology:
             what += f" using {d.technology}"
-        where = ", ".join(d.countries) or (d.region or "").replace("_", " ")
+        where = d.place_label
         return f"Searching {SOURCE_NAMES.get(name, name)} for {what}" + (f" in {where}" if where else "")
 
     # --- frontier ---------------------------------------------------------------------------
@@ -406,7 +406,7 @@ class CrawlRunner:
                          "source": source_for(e)} for e in homeless]
             country_facts = db.execute(select(CompanyFact.company, CompanyFact.value).where(
                 CompanyFact.job_id == self.job_id, CompanyFact.kind == "country")).all()
-        if not (named and d.countries) and not homeless:
+        if not (named and d.target_countries) and not homeless:
             return []
         self.note("search", f"Matching {len(named) + len(homeless)} named companies to registry entries "
                             "(Wikidata, GLEIF, SEC)", source="registries")
@@ -414,7 +414,7 @@ class CrawlRunner:
         # The crawler's own client: network rules apply, and tests decide what it can reach.
         resolver = self.entity_resolver
         settled = 0
-        if d.countries:
+        if d.target_countries:
             for r in named:
                 name, site = str(r.hint["company_name"]), registered_domain(r.url) or ""
                 # A website search kept without reading its homepage is the name's most popular site, not proof of
@@ -437,7 +437,7 @@ class CrawlRunner:
                     r.hint["country"], r.hint["_country_by"] = res.country, f"{res.by}: {res.detail}"
         elsewhere_names = {
             c.casefold() for c, val in country_facts
-            if d.countries and val and val not in d.countries
+            if d.target_countries and val and val not in d.target_countries
         }
         best: dict[str, dict[str, Any]] = {}
         for e in homeless:
@@ -447,7 +447,7 @@ class CrawlRunner:
             if key not in best or e["strength"] > best[key]["strength"]:
                 best[key] = e
         ordered_homeless = sorted(best.values(), key=lambda e: -e["strength"])
-        place = " ".join(COUNTRY_QIDS[c][1] for c in d.countries[:1] if c in COUNTRY_QIDS)
+        place = " ".join(COUNTRY_QIDS[c][1] for c in d.countries[:1] if c in COUNTRY_QIDS) or d.place_label
         finder = (WebsiteFinder(self.client, self.settings.searxng_url, self.fetch_text,
                                 hub=SearchHub.from_settings(self.client, self.settings.searxng_url))
                   if search_configured(self.settings.searxng_url) else None)
@@ -472,7 +472,7 @@ class CrawlRunner:
                                    "source_url": e["url"], "quote": ""})
             target = res.website or verified_site
             self.facts += resolution_facts(e["company"], registered_domain(target) if target else "", res)
-            if d.countries and res.country and res.country not in d.countries:
+            if d.target_countries and res.country and res.country not in d.target_countries:
                 continue
             if not target:
                 continue
@@ -823,16 +823,16 @@ class CrawlRunner:
             if registered_domain(page.url) == site and not unreadable(page):
                 checked.append((url_id, result, page))
         country, how = pages_country([doc] + [page for _id, _r, page in checked])
-        wanted = self.spec.discovery.countries
+        wanted, place = self.spec.discovery.target_countries, self.spec.discovery.place_label
         if country in wanted:
             return IN_COUNTRY, f"based in {country} ({how})", checked
         if country:
-            return OUTSIDE_COUNTRY, f"based in {country}, outside {', '.join(wanted)} ({how})", checked
+            return OUTSIDE_COUNTRY, f"based in {country}, outside {place} ({how})", checked
         read = len(checked)
         pages_read = f" ({', '.join(p.url for _i, _r, p in checked)})" if read else ""
         why = how or ("no address, country-code domain or one-country phone numbers on the homepage or "
                       f"{read} company page(s) read{pages_read}")
-        return COUNTRY_UNKNOWN, (f"could not confirm it is based in {', '.join(wanted)}: {why}"
+        return COUNTRY_UNKNOWN, (f"could not confirm it is based in {place}: {why}"
                                  + ("; the page budget stopped the check" if stopped else "")), checked
 
     def _extracted(self, doc: PageDoc) -> dict[str, list[Any]]:
@@ -991,7 +991,19 @@ class CrawlRunner:
                 self._finish(row.id, UrlStatus.skipped, f"redirected outside the crawl scope to {host_of(final)}")
                 return
             # A company's listed homepage that moved to its current domain (volkswagen.de ->
-            # volkswagen-group.com, bosch.de -> bosch.com) is the same company: crawl it there.
+            # volkswagen-group.com, bosch.de -> bosch.com) is the same company: crawl it there. But an address
+            # carrying the company's name that sends visitors to a site that does not is another organisation's
+            # brand page (MOLA, the London archaeology practice: en.mola.eu is Metsä's paper-towel brand and moves
+            # to metsagroup.com, which was then read as MOLA's own site, 2026-12-19).
+            named = str((row.hint or {}).get("company_name") or "")
+            if named and domain_fits(site, named) and not domain_fits(moved_to, named):
+                why = f"{site} redirects to {moved_to}, which does not carry the name {named!r}: another organisation"
+                self.fact(site, named, "website", "", why, final, "crawler")
+                self.save_facts()
+                self.allowed_sites.discard(site)
+                self._finish(row.id, UrlStatus.skipped, why)
+                self.note("dropped", f"Dropped {site}: {why}", final)
+                return
             self.allowed_sites.add(moved_to)
             self.note("queued", f"{site} moved to {moved_to}; reading it there", final)
             site = moved_to

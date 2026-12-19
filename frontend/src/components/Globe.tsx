@@ -6,9 +6,9 @@ export type { GlobeSignal, MoonState };
 // React wrapper for the research globe. Signals are handed over by id, so the scene sees each step once.
 // Steps older than a few seconds when they arrive (a page opened mid-run) are applied quietly, without
 // beams and ripples, so opening a run does not replay its whole history as fireworks.
-export default function Globe({ signals, demo = false, focus, labels = true, horizon, framed = false, moon, className = "" }:
+export default function Globe({ signals, demo = false, focus, labels = true, horizon, framed = false, moon, finished = false, places, className = "" }:
   { signals?: GlobeSignal[]; demo?: boolean; focus?: string[]; labels?: boolean; horizon?: number; framed?: boolean;
-    moon?: MoonState | null; className?: string }) {
+    moon?: MoonState | null; finished?: boolean; places?: Record<string, string>; className?: string }) {
   const host = useRef<HTMLDivElement>(null);
   const scene = useRef<GlobeScene | null>(null);
   const seen = useRef(0);
@@ -25,8 +25,13 @@ export default function Globe({ signals, demo = false, focus, labels = true, hor
     return () => { s.dispose(); scene.current = null; seen.current = 0; };
   }, [demo, labels, horizon, framed]);
 
-  const moonKey = moon ? `${moon.supplied}/${moon.proven}/${moon.unconfirmed}` : "";
+  useEffect(() => { scene.current?.setFinished(finished); }, [finished, demo, labels, horizon, framed]);
+
+  const moonKey = moon ? `${moon.supplied}/${moon.proven}/${moon.unconfirmed}/${moon.companies ?? ""}` : "";
   useEffect(() => { scene.current?.setMoon(moon ?? null); }, [moonKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const placesKey = places ? Object.entries(places).sort().map((e) => e.join("=")).join(",") : "";
+  useEffect(() => { if (places) scene.current?.setPlaces(places); }, [placesKey, demo, labels, horizon, framed]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const focusKey = (focus ?? []).join(",");
   useEffect(() => { scene.current?.setFocus(focusKey ? focusKey.split(",") : []); }, [focusKey]);

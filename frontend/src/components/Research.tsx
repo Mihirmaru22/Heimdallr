@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import type { Activity } from "../api";
+import { useQuery } from "@tanstack/react-query";
+import { api, type Activity } from "../api";
 import { KIND, hue } from "./ActivityFeed";
 import { AnimatedNumber } from "./AnimatedNumber";
 import { duration } from "./ui";
@@ -143,7 +144,45 @@ function Action({ l, fresh }: { l: Activity; fresh: boolean }) {
   );
 }
 
-function summary(b: Block, working: boolean): { icon: ReactNode; title: ReactNode; sub?: string; cls: string } {
+type Outcome = "working" | "kept" | "dropped" | "open";
+
+// A website's verdict in this run: the last keep or drop the run itself made (not a search source's).
+function decisionOf(b: Block) {
+  return [...b.lines].reverse().find((l) => !l.data.source && (l.data.kind === "kept" || l.data.kind === "dropped"));
+}
+function outcomeOf(b: Block, working: boolean): Outcome {
+  if (working) return "working";
+  const d = decisionOf(b);
+  return d ? (d.data.kind === "kept" ? "kept" : "dropped") : "open";
+}
+const OUTCOME_WORDS: Record<Outcome, string> = { working: "Checking", kept: "Kept", dropped: "Dropped", open: "No decision" };
+
+// The run's reason, without the "Kept example.com (Example):" lead the stream already shows.
+function reasonOf(msg: string, site: string) {
+  const m = msg.match(/^(Kept|Dropped|Served)\s+\S+(\s+\([^)]*\))?\s*[:-]\s*(.*)$/s);
+  const out = m ? m[3] : msg;
+  const bare = site.replace(/^www\./, "");
+  return out.startsWith(bare) ? out.slice(bare.length).replace(/^\s*[:-]\s*/, "") : out;
+}
+
+// A proof line, split for reading: what it is ("Job ad of Iovance Biotherapeutics"), the verdict in brackets
+// ("Mentioned"), and the quoted sentence.
+export function parseProof(msg: string) {
+  const q = msg.match(/"([^"]{8,})"?\s*$/s);
+  const quote = q ? q[1].replace(/\s+/g, " ").trim() : null;
+  let head = (q ? msg.slice(0, q.index) : msg).replace(/[:\s]+$/, "").replace(/^Proof:?\s*(in\s+)?(an?\s+)?/i, "");
+  // "Rejected <url>: <reason>": the link is shown on its own, so the reason is the headline.
+  const rej = head.match(/^Rejected\s+\S+?:\s+(.*)$/s);
+  if (rej) head = rej[1];
+  const v = head.match(/\(([^()]+)\)\s*$/);
+  const verdict = v ? v[1] : null;
+  if (v) head = head.slice(0, v.index).replace(/[:\s]+$/, "");
+  const unreviewed = /\bunreviewed\b/i.test(head);
+  head = head.replace(/:\s*unreviewed\s+/i, " names ").replace(/\bunreviewed\s+/i, "");
+  return { head: head.charAt(0).toUpperCase() + head.slice(1), verdict, quote, unreviewed };
+}
+
+function summary(b: Block, working: boolean): { icon: ReactNode; title: ReactNode; sub?: string; cls: string; outcome?: Outcome } {
   const count = (kind: string) => b.lines.filter((l) => l.data.kind === kind).length;
   const last = b.lines.at(-1)!;
   if (b.type === "note") {
@@ -153,29 +192,35 @@ function summary(b: Block, working: boolean): { icon: ReactNode; title: ReactNod
   if (b.type === "source") {
     const queued = count("queued");
     const reads = count("read");
-    const head = b.lines.find((l) => l.data.kind === "search") ?? b.lines[0];
-    const bits = [reads && `${reads} page${reads === 1 ? "" : "s"} opened`, queued && `${queued} site${queued === 1 ? "" : "s"} lined up`]
-      .filter(Boolean).join(" · ");
-    return { icon: working ? <Spinner /> : <span className="rs-done info">⌕</span>, title: head.message,
+    const search = b.lines.find((l) => l.data.kind === "search");
+    const yes = count("kept"), no = count("dropped");
+    const bits = [reads && `${reads} page${reads === 1 ? "" : "s"} opened`, queued && `${queued} site${queued === 1 ? "" : "s"} lined up`,
+      yes && `${yes} proof${yes === 1 ? "" : "s"} accepted`, no && `${no} rejected`].filter(Boolean).join(" · ");
+    // A source that only checked proof (no search of its own) is named, not headed by its first verdict.
+    const title = search ? search.message : `Proof checks: ${b.name.replace(/_/g, " ")}`;
+    return { icon: working ? <Spinner /> : <span className="rs-done info">⌕</span>, title,
       sub: working ? last.message : bits || last.message, cls: "source" };
   }
   const reads = count("read");
   const finds = count("found");
-  const decision = [...b.lines].reverse().find((l) => !l.data.source && (l.data.kind === "kept" || l.data.kind === "dropped"));
-  const verb = working ? "Working on" : decision?.data.kind === "dropped" ? "Dropped" : decision ? "Kept" : reads ? "Read" : "Checked";
-  const cls = working ? "site working" : decision?.data.kind === "dropped" ? "site dropped" : decision ? "site kept" : "site";
-  const bits = [reads && `${reads} page${reads === 1 ? "" : "s"}`, finds && `${finds} find${finds === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
+  const decision = decisionOf(b);
+  const outcome = outcomeOf(b, working);
+  const lastRead = [...b.lines].reverse().find((l) => l.data.kind === "read" && l.data.url);
+  const bits = [reads && `${reads} page${reads === 1 ? "" : "s"} read`, finds && `${finds} detail${finds === 1 ? "" : "s"} found`].filter(Boolean).join(" · ");
+  const sub = decision ? reasonOf(decision.message, b.name)
+    : working ? undefined
+    : lastRead ? `Last read ${path(String(lastRead.data.url))}` : undefined;
   return {
-    icon: working ? <Spinner /> : <span className={`rs-done ${decision?.data.kind === "dropped" ? "warn" : decision ? "ok" : "muted"}`}>
-      {decision?.data.kind === "dropped" ? "✕" : decision ? "✓" : "·"}</span>,
-    title: <><Favicon site={b.name} /><span className="rs-verb">{verb}</span> <b>{b.name.replace(/^www\./, "")}</b>
-      {bits && <span className="rs-bits mono">{bits}</span>}</>,
-    sub: working ? undefined : decision?.message,
-    cls,
+    icon: working ? <Spinner /> : <span className={`rs-done ${outcome === "dropped" ? "warn" : outcome === "kept" ? "ok" : "muted"}`}>
+      {outcome === "dropped" ? "✕" : outcome === "kept" ? "✓" : "·"}</span>,
+    title: <><Favicon site={b.name} /><b>{b.name.replace(/^www\./, "")}</b>{bits && <span className="rs-bits mono">{bits}</span>}</>,
+    sub,
+    cls: `site ${outcome}`,
+    outcome,
   };
 }
 
-function Step({ b, working, freshFrom, calm = false }: { b: Block; working: boolean; freshFrom: number; calm?: boolean }) {
+function Step({ b, working, freshFrom, calm = false, proof }: { b: Block; working: boolean; freshFrom: number; calm?: boolean; proof?: Activity }) {
   const reduce = useReducedMotion();
   const [open, setOpen] = useState(false);
   const s = summary(b, working);
@@ -195,8 +240,21 @@ function Step({ b, working, freshFrom, calm = false }: { b: Block; working: bool
           <span className={working ? "rs-shimmer" : ""}>{s.title}</span>
           {s.sub && <span className="rs-sub">{s.sub}</span>}
         </span>
-        {!working && <span className="rs-more muted small">{open ? "hide" : `${b.lines.length} step${b.lines.length === 1 ? "" : "s"}`}</span>}
+        <span className="rs-right">
+          {s.outcome && <span className={`rs-pill ${s.outcome}`}>{OUTCOME_WORDS[s.outcome]}</span>}
+          {!working && <span className="rs-more muted small">{open ? "hide steps" : `${b.lines.length} step${b.lines.length === 1 ? "" : "s"}`}</span>}
+        </span>
       </button>
+      {proof && !working && (() => {
+        const p = parseProof(proof.message);
+        const url = typeof proof.data.url === "string" ? proof.data.url : null;
+        return p.quote ? (
+          <div className="rs-inline-proof">
+            <blockquote className="rs-quote">“{p.quote.length > 200 ? `${p.quote.slice(0, 200)}…` : p.quote}”</blockquote>
+            <span className="rs-proof-src mono">{p.verdict ? `${p.verdict} · ` : ""}{url ? <a href={url} target="_blank" rel="noreferrer noopener">{short(url).split("/")[0]} <External size={11} /></a> : null}</span>
+          </div>
+        ) : null;
+      })()}
       {lined.length > 0 && (working || !open) && (
         <div className="rs-stack" aria-label="Sites lined up">
           {lined.slice(0, 14).map((site) => <Favicon key={site} site={site} />)}
@@ -221,8 +279,8 @@ function Step({ b, working, freshFrom, calm = false }: { b: Block; working: bool
 // A replay of a finished run: its stored lines handed in one by one, sped up. `now` is the recorded time reached.
 export type ResearchReplay = { now: number; speed: number; progress: number; recordedMs: number; replayMs: number };
 
-export default function Research({ lines, live, state, title, question, elapsed, createdAt, focus, stats, summary: done, actions, crumbs, replay = null }: {
-  lines: Activity[]; live: boolean; focus: string[]; state: string; title: string; question?: string; elapsed: number | null;
+export default function Research({ lines, live, state, title, question, elapsed, createdAt, focus, stats, summary: done, actions, crumbs, replay = null, focusLabel, places }: {
+  lines: Activity[]; live: boolean; focus: string[]; focusLabel?: string; places?: Record<string, string>; state: string; title: string; question?: string; elapsed: number | null;
   createdAt: string | null; stats: ResearchStat[]; summary?: string; actions: ReactNode; crumbs: ReactNode; replay?: ResearchReplay | null;
 }) {
   const tick = useNow(live);
@@ -235,7 +293,11 @@ export default function Research({ lines, live, state, title, question, elapsed,
   const blocks = useMemo(() => group(lines), [lines]);
   // The globe draws the same lines: a beam per search, a dot per page read, a flare per site kept.
   // In a replay every line is new to the viewer, so it is handed over without its old timestamp and animates.
-  const moon = useMemo(() => brahmanTally(lines), [lines]);
+  // Brahman's size for its planet: Postgres's own estimate, refreshed every 10 minutes on the server.
+  const brahman = useQuery({ queryKey: ["brahman-stats"], queryFn: () => api.get<{ companies: number | null }>("/brahman/stats"),
+    staleTime: 600_000, retry: false });
+  const bTally = useMemo(() => brahmanTally(lines), [lines]);
+  const moon = useMemo(() => ({ ...bTally, companies: brahman.data?.companies ?? null }), [bTally, brahman.data?.companies]);
   const signals = useMemo(() => lines.map((l) => ({ id: l.id, kind: l.data.kind, site: l.data.site,
     source: (l.data.source as string | undefined) ?? null, at: replay ? undefined : l.created_at })), [lines, replay != null]);
   const [all, setAll] = useState(false);
@@ -247,14 +309,31 @@ export default function Research({ lines, live, state, title, question, elapsed,
 
   const isWorking = (b: Block) => moving && b.type !== "note" && now - b.lastAt < activeMs;
   const working = blocks.filter(isWorking);
-  const hidden = all ? 0 : Math.max(0, blocks.length - SHOWN_BLOCKS);
-  const shown = hidden ? blocks.slice(hidden) : blocks;
+  // Filter the websites by outcome, so a person can go straight to what was kept or why things were dropped.
+  const [filter, setFilter] = useState<"all" | Outcome>("all");
+  const siteBlocks = blocks.filter((b) => b.type === "site");
+  const outcomes = new Map(siteBlocks.map((b) => [b.key, outcomeOf(b, isWorking(b))]));
+  const tally = (o: Outcome) => siteBlocks.filter((b) => outcomes.get(b.key) === o).length;
+  const tabs: { key: "all" | Outcome; label: string; n: number }[] = [
+    { key: "all", label: "All steps", n: blocks.length },
+    { key: "kept", label: "Kept", n: tally("kept") },
+    { key: "dropped", label: "Dropped", n: tally("dropped") },
+    { key: "working", label: "Checking now", n: tally("working") },
+    { key: "open", label: "No decision", n: tally("open") },
+  ];
+  const filtered = filter === "all" ? blocks : siteBlocks.filter((b) => outcomes.get(b.key) === filter);
+  const hidden = all ? 0 : Math.max(0, filtered.length - SHOWN_BLOCKS);
+  const shown = hidden ? filtered.slice(hidden) : filtered;
   // In a replay several lines can land each second; the headline holds each one for at least 1.2 s so it reads.
   const current = useSteady(lines.at(-1), replay ? 1200 : 0);
   const quiet = current ? Math.max(0, Math.round((now - at(current)) / 1000)) : 0;
 
   const searchReads = lines.filter((l) => l.data.source && l.data.kind === "read").length;
   const evidence = lines.filter((l) => l.data.source && (l.data.kind === "kept" || l.data.kind === "dropped"));
+  // The accepted proof for each kept website, quoted right under it in the stream.
+  // Job-ad and proof checks are already grouped under the website they're about; other sources name the site.
+  const isProof = (l: Activity) => !!l.data.source && l.data.kind === "kept" && /"/.test(l.message);
+  const proofFor = (b: Block) => [...b.lines].reverse().find(isProof) ?? [...evidence].reverse().find((l) => isProof(l) && l.data.site === b.name);
   const accepted = evidence.filter((l) => l.data.kind === "kept").length;
   const sources = blocks.filter((b) => b.type === "source").length;
   const sites = blocks.filter((b) => b.type === "site").length;
@@ -266,7 +345,7 @@ export default function Research({ lines, live, state, title, question, elapsed,
   return (
     <section className="rs" aria-label="Live research">
       <div className="rs-stage force-dark">
-      <LazyGlobe signals={signals} focus={focus} framed moon={moon} className="rs-globe" />
+      <LazyGlobe signals={signals} focus={focus} framed moon={moon} finished={!moving} places={places} className="rs-globe" />
       <div className="rs-scrim" aria-hidden />
       <div className="rs-stage-grid">
       <header className="rs-top">
@@ -338,20 +417,29 @@ export default function Research({ lines, live, state, title, question, elapsed,
       <div className="rs-legend" aria-hidden>
         <span><i className="lg search" />search</span><span><i className="lg seen" />page read</span><span><i className="lg kept" />kept</span>
         <span><i className="lg found" />detail found</span><span><i className="lg dropped" />dropped</span>
-        <span title="Brahman, our company database. The lit part is how much of what it supplied this run was proven."><i className="lg moon" />moon: Brahman, lit = share proven</span>
-        {focus.length > 0 && <span><i className="lg focus" />{focus.join(", ")}</span>}
+        <span title="Brahman, our own company database. Its gold dots show how much of what it supplied in this run was proven."><i className="lg moon" />Brahman planet: gold = share proven</span>
+        {focus.length > 0 && <span><i className="lg focus" />{focusLabel || focus.join(", ")}</span>}
       </div>
       </div>
       </div>
 
       <div className="rs-body">
         <div className="rs-stream-wrap">
+          <div className="rs-tabs" role="tablist" aria-label="Show steps">
+            {tabs.map((t) => (t.n > 0 || t.key === "all" || t.key === filter) && (
+              <button key={t.key} type="button" role="tab" aria-selected={filter === t.key}
+                className={`rs-tab ${t.key} ${filter === t.key ? "on" : ""}`} onClick={() => setFilter(t.key)}>
+                {t.label}<span className="mono">{t.n.toLocaleString()}</span>
+              </button>
+            ))}
+          </div>
           <div className="rs-stream" ref={box} role="log" aria-live="off" tabIndex={0}
             onScroll={(e) => { const el = e.currentTarget; setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 60); }}>
             {hidden > 0 && <button type="button" className="rs-earlier" onClick={() => setAll(true)}>Show {hidden.toLocaleString()} earlier steps</button>}
             {shown.length === 0 && <p className="rs-empty">{live ? <><Spinner /> Waiting for the first step…</> : "No steps were recorded for this run."}</p>}
             <ol className="rs-steps">
-              {shown.map((b) => <Step key={b.key} b={b} working={isWorking(b)} freshFrom={firstSeen.current ?? 0} calm={!!replay} />)}
+              {shown.map((b) => <Step key={b.key} b={b} working={isWorking(b)} freshFrom={firstSeen.current ?? 0} calm={!!replay}
+                proof={b.type === "site" && outcomes.get(b.key) === "kept" ? proofFor(b) : undefined} />)}
             </ol>
           </div>
           {!follow && <button type="button" className="rs-jump" onClick={() => setFollow(true)}>Jump to latest ↓</button>}
@@ -370,16 +458,25 @@ export default function Research({ lines, live, state, title, question, elapsed,
           </div>}
           {evidence.length > 0 && (
             <div className="rs-rail-card">
-              <span className="rs-label">Latest proof checks</span>
+              <span className="rs-label">Latest proof <span className="mono">{accepted} accepted · {evidence.length - accepted} rejected</span></span>
               <ul className="rs-proofs">
-                {evidence.slice(-5).reverse().map((l) => (
-                  <li key={l.id} className={l.data.kind === "kept" ? "rs-yes" : "rs-no"}>
-                    <span>{l.data.kind === "kept" ? "✓" : "✕"}</span>
-                    <span className="small">{l.message.length > 180 ? `${l.message.slice(0, 180)}…` : l.message}
-                      {typeof l.data.url === "string" && <a href={l.data.url} target="_blank" rel="noreferrer noopener" className="rs-open" aria-label="Open source"><External size={11} /></a>}
-                    </span>
-                  </li>
-                ))}
+                {evidence.slice(-5).reverse().map((l) => {
+                  const p = parseProof(l.message);
+                  const url = typeof l.data.url === "string" ? l.data.url : null;
+                  const yes = l.data.kind === "kept";
+                  return (
+                    <li key={l.id} className={`rs-proof ${yes ? "yes" : "no"}`}>
+                      <div className="rs-proof-top">
+                        <span className={`rs-pill ${yes ? "kept" : "dropped"}`}>{yes ? "Accepted" : "Rejected"}</span>
+                        {p.verdict && <span className="rs-chip">{p.verdict}</span>}
+                        {p.unreviewed && <span className="rs-chip warn" title="Kept on the rules alone: the free model didn't review it">not model-reviewed</span>}
+                      </div>
+                      <p className="rs-proof-head">{p.head}</p>
+                      {p.quote && <blockquote className="rs-quote">“{p.quote.length > 220 ? `${p.quote.slice(0, 220)}…` : p.quote}”</blockquote>}
+                      {url && <a href={url} target="_blank" rel="noreferrer noopener" className="rs-proof-src mono">{short(url).split("/")[0]} <External size={11} /></a>}
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}

@@ -180,9 +180,8 @@ class SecFilingsProvider:
         d = spec.discovery
         if not d.technology:
             raise DiscoveryError("SEC filings search needs a technology to look for")
-        if d.countries and "US" not in d.countries:
-            raise DiscoveryError("SEC filings cover companies listed in the US; skipped for "
-                                 + ", ".join(d.countries))
+        if d.target_countries and "US" not in d.target_countries:
+            raise DiscoveryError("SEC filings cover companies listed in the US; skipped for " + d.place_label)
         product = product_for(d.technology, d.technology_aliases)
         client = self.client or httpx.AsyncClient(timeout=60, follow_redirects=True,
                                                   headers={"User-Agent": get_settings().user_agent})
@@ -219,7 +218,8 @@ class SecFilingsProvider:
                 base = dict(company=name, product=product.name, url=url, evidence_date=day, source_type=source_type,
                             website="", quote="", relationship="", judged_by="", strength=0.0, verdict="")
                 states = set(src.get("biz_states") or [])
-                if d.countries and (not states & US_STATES or src.get("form", "").split("/")[0] in FOREIGN_FORMS):
+                foreign = not states & US_STATES or src.get("form", "").split("/")[0] in FOREIGN_FORMS
+                if d.target_countries and foreign:
                     self._record(**base, kept=False, reason="business address outside the US")
                     continue
                 if wanted_sics is not None and not set(src.get("sics") or []) & wanted_sics:
