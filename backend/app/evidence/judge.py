@@ -80,7 +80,6 @@ def makes_product(company: str, product: Product) -> bool:
     """The company is the product's maker: the product carries the company's name ("PTC" -> "PTC Windchill",
     "Oracle Corporation" -> "Oracle NetSuite"), or a known maker of a product named inside it."""
     from app.discovery.websites import name_words
-
     from app.evidence.adoption import GENERIC
 
     words = set(name_words(company))
