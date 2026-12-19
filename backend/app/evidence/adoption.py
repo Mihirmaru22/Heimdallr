@@ -39,7 +39,8 @@ OUTCOME_VERBS = (r"achieves|achieved|achieving|transforms|transformed|transformi
                  r"accelerates|accelerated|simplifies|simplified|centrali[sz]es|centrali[sz]ed|"
                  r"improves|improved|reduces|reduced|cuts|saves|saved|speeds|increases|increased|enhances|"
                  r"enhanced|optimi[sz]es|optimi[sz]ed|delivers|delivered|drives|gains|builds|develops|launches|"
-                 r"unlocks|empowers|elevates|expands|consolidates|consolidated|revolutioni[sz]es")
+                 r"unlocks|empowers|elevates|expands|consolidates|consolidated|revolutioni[sz]es|"
+                 r"tracks|fast-tracks|tames|tackles|secures|wins|innovates")
 # The product as the subject, the organisation as the object: "NetSuite powers GetBusy", "NetSuite helps Paysend".
 PRODUCT_VERBS = r"powers|powered|helps|helped|enables|enabled|supports|supported|underpins|underpinned"
 # The noun forms of adopting: "Acme's implementation of NetSuite", "its selection, implementation and use of".
@@ -181,12 +182,24 @@ def _is_country(name: str) -> bool:
 HEADLINE_VERB = re.compile(rf"(?:{ACTIVE_VERBS}|{OUTCOME_VERBS}|{PRODUCT_VERBS})")
 
 
+# Job titles that follow a name in a quote's attribution ("Syneos Health CEO Sayee Natarajan"): the name ends there.
+ROLES = {"ceo", "cto", "cio", "cfo", "coo", "cmo", "cdo", "ciso", "founder", "co-founder", "director", "head",
+         "president", "chairman", "chair", "manager", "vp", "svp", "evp", "chief", "partner"}
+# Words that stand before a headline's verb ("Deinland Solar Fast Tracks Climate Goals").
+VERB_LEADS = {"fast", "quickly", "rapidly", "further", "successfully", "significantly", "dramatically"}
+
+
 def headline_cut(name: str) -> str:
     """A name taken from a story's headline ends where the headline's verb starts: "BSI Improves" -> "BSI", "NRI
-    Reduces Application Development Efforts" -> "NRI". Only a capitalised verb after the first word ends it."""
+    Reduces Application Development Efforts" -> "NRI", "Deinland Solar Fast Tracks Climate Goals" -> "Deinland
+    Solar"; one taken from a quote's attribution ends at the job title ("Syneos Health CEO Sayee Natarajan" ->
+    "Syneos Health"). Only a capitalised word after the first ends it."""
     words = name.split()
     for i, w in enumerate(words[1:], start=1):
-        if w[:1].isupper() and HEADLINE_VERB.fullmatch(w.lower().rstrip(".,;:")):
+        bare = w.lower().rstrip(".,;:")
+        if w[:1].isupper() and (HEADLINE_VERB.fullmatch(bare) or bare in ROLES):
+            while i > 1 and words[i - 1].lower() in VERB_LEADS:
+                i -= 1
             return " ".join(words[:i]).strip(" ,;:-")
     return name
 

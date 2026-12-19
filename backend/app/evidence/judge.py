@@ -81,9 +81,19 @@ def makes_product(company: str, product: Product) -> bool:
     "Oracle Corporation" -> "Oracle NetSuite"), or a known maker of a product named inside it."""
     from app.discovery.websites import name_words
 
+    from app.evidence.adoption import GENERIC
+
     words = set(name_words(company))
     product_words = set(re.findall(r"[a-z0-9]+", product.name.lower()))
     if words and words <= product_words:
+        return True
+    # The product itself, or another of its maker's products, written where a customer would be: "Autonomous AI
+    # Database" (the product's words and generic ones), "Oracle EBS" (the maker's name first) (2026-12-19).
+    every = {w for n in product.names for w in re.findall(r"[a-z0-9]+", n.lower())}
+    if words & every and words <= every | GENERIC:
+        return True
+    maker = product.name.split()[0].lower() if len(product.name.split()) > 1 else ""
+    if maker and len(maker) >= 3 and company.split()[0].lower() == maker:
         return True
     name = company.lower()
     typed = f" {' '.join(re.findall(r'[a-z0-9/]+', product.name.lower()))} "
