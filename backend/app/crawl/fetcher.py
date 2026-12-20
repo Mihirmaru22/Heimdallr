@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import get_settings
-from app.crawl.netguard import BlockedDestination, check_url
+from app.crawl.netguard import BLOCKED, BlockedDestination, check_url
 from app.crawl.urlnorm import normalize_url
 
 log = logging.getLogger("webdata.fetch")
@@ -330,7 +330,8 @@ class Fetcher:
                 log.info("fetch timed out: %s", current)
                 raise FetchError("timeout", "timed out", retryable=True) from None
             except httpx.TransportError as exc:
-                if isinstance(exc.__cause__, BlockedDestination) or "non-public" in str(exc):
+                if isinstance(exc.__cause__, BlockedDestination) or str(exc).startswith(BLOCKED) \
+                        or "non-public" in str(exc):
                     raise FetchError("blocked", str(exc), retryable=False) from None
                 # No HTTP response means no "HTTP Request" log line either: without this, a site that drops
                 # the connection leaves no trace at all.

@@ -67,3 +67,18 @@ def test_private_exception_needs_exact_host_and_port():
 def test_parse_target_defaults_ports_and_idna():
     assert parse_target("https://Example.COM./") == ("https", "example.com", 443)
     assert parse_target("http://bücher.example/")[1] == "xn--bcher-kva.example"
+
+
+async def test_a_refused_connection_is_an_ordinary_httpx_connection_error():
+    # A name that stops resolving mid-job raised BlockedDestination out of every httpx call and ended whole
+    # benchmark runs (2026-12-17, 2026-12-20); callers handle httpx.HTTPError.
+    import httpx
+
+    from app.crawl.netguard import make_client
+
+    def private(host, port):
+        return ["10.0.0.5"]
+
+    async with make_client(resolver=private, proxy="") as client:
+        with pytest.raises(httpx.ConnectError, match="blocked destination"):
+            await client.get("http://site.example/")
