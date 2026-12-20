@@ -1200,7 +1200,9 @@ def select_profile_targets(
                     ))
               )
               {extra_sql}
-            ORDER BY (p.iso2 = ANY(ARRAY['GB', 'IN', 'US'])) DESC NULLS LAST,
+            ORDER BY (p.size = '201-500') DESC NULLS LAST,
+                     (p.iso2 = ANY(ARRAY['GB', 'IN', 'US', 'DE', 'FR', 'SE', 'NO', 'DK', 'FI'])) DESC NULLS LAST,
+                     (p.iso2 = ANY(ARRAY['GB', 'IN', 'US'])) DESC NULLS LAST,
                      (coalesce(nullif(regexp_replace(split_part(p.size, '-', 1),
                          '[^0-9]', '', 'g'), '')::int, 0) BETWEEN 51 AND 500) DESC,
                      coalesce(nullif(regexp_replace(split_part(p.size, '-', 1),
