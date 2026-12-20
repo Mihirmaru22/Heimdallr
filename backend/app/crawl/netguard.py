@@ -43,6 +43,9 @@ class BlockedDestination(Exception):
     """The URL or the address it resolves to is not allowed."""
 
 
+BLOCKED = "blocked destination"  # how a refused connection's error message starts
+
+
 @dataclass(frozen=True)
 class Destination:
     scheme: str
@@ -178,7 +181,14 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
                           local_address: str | None = None,
                           socket_options: Iterable[Any] | None = None) -> httpcore.AsyncNetworkStream:
         scheme = "https" if port == 443 else "http"
-        dest = check_url(f"{scheme}://{_bracket(host)}:{port}/", resolver=self._resolver)
+        try:
+            dest = check_url(f"{scheme}://{_bracket(host)}:{port}/", resolver=self._resolver)
+        except BlockedDestination as exc:
+            # Raised as a connection error, which httpx turns into httpx.ConnectError: every caller that handles
+            # a site it cannot reach handles this too. Raised bare, a name that stopped resolving mid-job (or a
+            # redirect to an internal host) escaped every `except httpx.HTTPError` and ended whole benchmark runs
+            # (q2-main-c1 on 2026-12-17, q2-41-c1 on 2026-12-20).
+            raise httpcore.ConnectError(f"{BLOCKED}: {exc}") from exc
         last_exc: Exception | None = None
         for address in dest.addresses:  # every address was validated; try them in order
             try:
