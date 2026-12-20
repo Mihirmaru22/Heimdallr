@@ -1154,6 +1154,8 @@ def select_profile_targets(
     *,
     require_team_page: bool = False,
     exclude_domains: list[str] | None = None,
+    shard_idx: int | None = None,
+    shard_total: int = 1,
 ) -> list[str]:
     """Select pending real-company homepages (`51-500` in GB/IN/US first) for extraction."""
     if limit <= 0:
@@ -1179,6 +1181,9 @@ def select_profile_targets(
     if exclude_domains:
         clauses.append("AND NOT (l.domain = ANY(%s))")
         params.append(exclude_domains)
+    if shard_total > 1 and shard_idx is not None:
+        clauses.append("AND abs(hashtext(l.domain)) %% %s = %s")
+        params.extend([shard_total, shard_idx])
     params.append(limit)
     extra_sql = "\n              ".join(clauses)
     rows = conn.execute(
@@ -1281,6 +1286,8 @@ def run_gemma_profiles(
     skip_claude: bool = True,
     stop_ist: str | None = None,
     groq_models: list[str] | None = None,
+    shard_idx: int | None = None,
+    shard_total: int = 1,
 ) -> dict[str, Any]:
     """Run isolated Gemma 4 + Groq extraction on real company pages (26b + team-prioritized Groq)."""
     s = get_settings()
@@ -1301,10 +1308,20 @@ def run_gemma_profiles(
     if GROQ_TEAM_MODEL in chosen_groq and budget.remaining(GROQ_TEAM_MODEL) > 0:
         team_limit = min(limit, budget.remaining(GROQ_TEAM_MODEL))
         team_domains = select_profile_targets(
-            conn, limit=team_limit, skip_claude=skip_claude, require_team_page=True
+            conn,
+            limit=team_limit,
+            skip_claude=skip_claude,
+            require_team_page=True,
+            shard_idx=shard_idx,
+            shard_total=shard_total,
         )
     domains = select_profile_targets(
-        conn, limit=limit, skip_claude=skip_claude, exclude_domains=team_domains or None
+        conn,
+        limit=limit,
+        skip_claude=skip_claude,
+        exclude_domains=team_domains or None,
+        shard_idx=shard_idx,
+        shard_total=shard_total,
     )
     team_items = _load_company_inputs(conn, team_domains)
     items = _load_company_inputs(conn, domains)
