@@ -157,8 +157,8 @@ def uk_quality_reject(dom: str, info: dict, cand: dict) -> str | None:
     if GOV_EDU_RE.search(dom):
         return "gov_edu"
     fnd, inc_yr = info.get("founded"), cand.get("inc_year")
-    if fnd is not None and inc_yr is not None and inc_yr > fnd + 3:
-        return "inc_gap"
+    if fnd is not None and inc_yr is not None and inc_yr >= 2025 and inc_yr - fnd >= 3:
+        return "newco_recent"
     if uk_sic_contradicts(info.get("sector"), cand.get("sic_codes")):
         return "sic_sector"
     return None
@@ -175,7 +175,7 @@ def main() -> None:
 
             cur.execute("""
                 WITH coh AS (SELECT DISTINCT domain FROM kb.depth_cohort WHERE iso2 = 'GB')
-                SELECT coh.domain, p.name, p.city, l.sector
+                SELECT coh.domain, p.name, p.city, p.founded, l.sector
                 FROM coh
                 LEFT JOIN LATERAL (
                     SELECT name, city, founded FROM kb.pdl_company pc
