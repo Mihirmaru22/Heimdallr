@@ -693,6 +693,55 @@ def kb_extract_reg_links(sample: int) -> None:
         print(f"  {dom} | {reg_name} | {rid} | {rname} | {url}")
 
 
+def kb_gemma_profiles(
+    limit: int,
+    models: str,
+    include_claude: bool,
+    stop_ist: str | None,
+    groq_models: str | None = None,
+    shard: str | None = None,
+) -> None:
+    import psycopg
+
+    from app.kb import gemma_profile
+    from app.kb.pdl import kb_dsn
+
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    groq_list = None if groq_models is None else [m.strip() for m in groq_models.split(",") if m.strip()]
+    shard_idx, shard_total = None, 1
+    if shard:
+        i_s, n_s = shard.split("/", 1)
+        shard_idx, shard_total = int(i_s), int(n_s)
+        if not (0 <= shard_idx < shard_total):
+            raise ValueError(f"invalid --shard {shard!r}: expected 0 <= idx < total")
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        stats = gemma_profile.run_gemma_profiles(
+            conn,
+            limit=limit,
+            models=model_list,
+            skip_claude=not include_claude,
+            stop_ist=stop_ist,
+            groq_models=groq_list,
+            shard_idx=shard_idx,
+            shard_total=shard_total,
+        )
+    print(f"Gemma profile batch: {stats}")
+
+
+def kb_gemma_bench(limit: int, seed: int, out: str | None, no_embed: bool) -> None:
+    import psycopg
+
+    from app.kb import gemma_profile
+    from app.kb.pdl import kb_dsn
+
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        stats, report = gemma_profile.run_benchmark(
+            conn, limit=limit, seed=seed, out_path=out, use_embeddings=not no_embed,
+        )
+    print(f"Gemma benchmark stats: {stats}")
+    print(report[:2500])
+
+
 def kb_link_registers(refresh: bool) -> None:
     import time
     from pathlib import Path
@@ -1565,6 +1614,18 @@ def main() -> None:
     p.add_argument("--sample", type=int, default=20, help="sample CIN rows to print (default 20)")
     p = sub.add_parser("kb-extract-reg-links", help="extract and validate UK/CIN/SEC numbers from site footers")
     p.add_argument("--sample", type=int, default=20, help="random validated rows to print (default 20)")
+    p = sub.add_parser("kb-gemma-profiles", help="run Gemma 4 profile extraction on real companies")
+    p.add_argument("--limit", type=int, default=500, help="max companies per batch (default 500)")
+    p.add_argument("--models", default="gemma-4-26b-a4b-it,gemma-4-31b-it", help="comma-separated Gemma models")
+    p.add_argument("--include-claude", action="store_true", help="also run domains with multi-page Claude rows")
+    p.add_argument("--stop-ist", default=None, help="stop cleanly at HH:MM IST (e.g. 18:50)")
+    p.add_argument("--groq-models", default=None, help="comma-separated Groq models (empty string disables)")
+    p.add_argument("--shard", default=None, help="optional domain shard idx/total (e.g. 0/3) for multi-key runs")
+    p = sub.add_parser("kb-gemma-bench", help="benchmark Gemma 4 vs Sonnet on real profile pages")
+    p.add_argument("--limit", type=int, default=300, help="number of Sonnet rows to compare (default 300)")
+    p.add_argument("--seed", type=int, default=42, help="deterministic sampling seed (default 42)")
+    p.add_argument("--out", default=None, help="optional markdown report path")
+    p.add_argument("--no-embed", action="store_true", help="skip MiniLM semantic similarity scoring")
     p = sub.add_parser("kb-link-registers", help="two-signal link of UK CH, CIN, and GLEIF LEI to domains")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata LEI SPARQL")
     p = sub.add_parser("kb-link-sec", help="resolve domains/QIDs for all listed SEC issuers via Wikidata")
@@ -1655,6 +1716,12 @@ def main() -> None:
         return kb_link_india_cin(args.sample)
     if args.cmd == "kb-extract-reg-links":
         return kb_extract_reg_links(args.sample)
+    if args.cmd == "kb-gemma-profiles":
+        return kb_gemma_profiles(
+            args.limit, args.models, args.include_claude, args.stop_ist, args.groq_models, args.shard
+        )
+    if args.cmd == "kb-gemma-bench":
+        return kb_gemma_bench(args.limit, args.seed, args.out, args.no_embed)
     if args.cmd == "kb-link-registers":
         return kb_link_registers(args.refresh)
     if args.cmd == "kb-link-sec":
