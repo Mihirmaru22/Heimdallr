@@ -10,6 +10,7 @@ Suffix-normalized name (LTD/LIMITED/PLC/LLP/INC/CO/GROUP/HOLDINGS; NEVER strip U
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -18,8 +19,11 @@ from pathlib import Path
 
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-india-cin/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.pdl import kb_dsn
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 UK_PC_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\b", re.I)
 UK_SUFFIXES = {
@@ -324,8 +328,8 @@ def main() -> None:
                 f"  {i:2d}. {r['domain']:26s} | {r['name_key'][:20]:20s} | {r['company_number']} | "
                 f"{r['pc_raw']:8s} | {r['town_raw'][:12]:12s} | sec={r['sector'][:12]:12s} | sic={r['sic'][:16]}"
             )
-    Path("/home/mihir/uk_ch_norm_dryrun.json").write_text(json.dumps(res, indent=2, default=str))
-    Path("/home/mihir/uk_ch_norm_samples30.json").write_text(json.dumps(samples, indent=2, default=str))
+    (OUT_DIR / "uk_ch_norm_dryrun.json").write_text(json.dumps(res, indent=2, default=str))
+    (OUT_DIR / "uk_ch_norm_samples30.json").write_text(json.dumps(samples, indent=2, default=str))
 
 
 if __name__ == "__main__":

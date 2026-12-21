@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -15,8 +16,11 @@ from pathlib import Path
 
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-india-cin/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.pdl import kb_dsn
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 PIN_RE = re.compile(r"\b([1-8]\d{5})\b")
 CITY_CLEAN_RE = re.compile(r"[^a-z]+")
@@ -109,8 +113,8 @@ def city_alias_match(site_cities: set[str], addr_norm: str) -> bool:
 
 
 def main() -> None:
-    dry = json.loads(Path("/home/mihir/india_mca_dryrun.json").read_text())
-    samples_prev = json.loads(Path("/home/mihir/india_mca_samples30.json").read_text())
+    dry = json.loads((OUT_DIR / "india_mca_dryrun.json").read_text())
+    samples_prev = json.loads((OUT_DIR / "india_mca_samples30.json").read_text())
     rng = random.Random(20261221)
 
     with (
@@ -308,9 +312,9 @@ def main() -> None:
                         f"MCA={r['addr'][:30]!r} | sec={r['sector'][:12]:12s} | act={r['activity'][:16]:16s} | "
                         f"std={int(r['std_hit'])} | pins={r['pins']}"
                     )
-            Path("/home/mihir/india_mca_in_norm_dryrun.json").write_text(json.dumps(m2, indent=2, default=str))
-            Path("/home/mihir/india_mca_in_norm_samples30.json").write_text(json.dumps(out2, indent=2, default=str))
-            print("WROTE /home/mihir/india_mca_in_norm_dryrun.json and /home/mihir/india_mca_in_norm_samples30.json", flush=True)
+            (OUT_DIR / "india_mca_in_norm_dryrun.json").write_text(json.dumps(m2, indent=2, default=str))
+            (OUT_DIR / "india_mca_in_norm_samples30.json").write_text(json.dumps(out2, indent=2, default=str))
+            print(f"WROTE {OUT_DIR}/india_mca_in_norm_dryrun.json and {OUT_DIR}/india_mca_in_norm_samples30.json", flush=True)
 
 
 if __name__ == "__main__":

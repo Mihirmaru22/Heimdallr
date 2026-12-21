@@ -55,7 +55,7 @@ ALTER TABLE kb.gemma_profile ADD COLUMN IF NOT EXISTS retry_count integer NOT NU
 """
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-EVAL_FLAG_PATH = "/home/mihir/.eval_running.flag"
+EVAL_FLAG_PATH: str | None = None  # override for tests; otherwise settings.eval_flag_path
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_DAILY_REQUEST_CAP = 95
 GROQ_TPM_LIMIT = 7_200
@@ -813,7 +813,7 @@ async def _run_gemma_items(
         if (
             model in exhausted
             or (deadline_wall and time.time() >= deadline_wall)
-            or os.path.exists(EVAL_FLAG_PATH)
+            or os.path.exists(EVAL_FLAG_PATH or get_settings().eval_flag_path)
         ):
             return True
         return bool(is_groq and budget.remaining(model) <= 0)

@@ -2,11 +2,12 @@
 # ruff: noqa: E501
 """1) Write in_norm_pin (+3,472) and in_norm_city (+1,397) to kb.domain_register_link.
 2) Filter state-only tiers (mca_name_state + in_norm_state) for independent city/STD proof.
-   Save candidates to /home/mihir/india_mca_state_promoted.json and print 30 random rows for audit (no writes yet).
+   Save candidates to ~/india_mca_state_promoted.json and print 30 random rows for audit (no writes yet).
 """
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -14,8 +15,11 @@ from pathlib import Path
 
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-india-cin/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.pdl import kb_dsn
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 CITY_CLEAN_RE = re.compile(r"[^a-z]+")
 IN_STD_RE = re.compile(r"(?:\+91[\s-]?)?0?([1-9]\d{1,3})[\s-]?\d{6,8}")
@@ -160,8 +164,8 @@ def in_quality_flags(
 
 
 def main() -> None:
-    dry1 = json.loads(Path("/home/mihir/india_mca_dryrun.json").read_text())
-    dry2 = json.loads(Path("/home/mihir/india_mca_in_norm_dryrun.json").read_text())
+    dry1 = json.loads((OUT_DIR / "india_mca_dryrun.json").read_text())
+    dry2 = json.loads((OUT_DIR / "india_mca_in_norm_dryrun.json").read_text())
     rng = random.Random(202612212)
 
     with (
@@ -298,8 +302,8 @@ def main() -> None:
             f"  {i:2d}. {r['domain']:26s} | {r['mca_name'][:28]:28s} | {r['proof']:28s} | "
             f"sec={r['sector'][:13]:13s} | act={r['activity'][:17]:17s} | mca={r['mca_addr'][:40]!r}"
         )
-    Path("/home/mihir/india_mca_state_promoted.json").write_text(json.dumps(promoted, indent=2))
-    Path("/home/mihir/india_mca_state_promoted_30.json").write_text(json.dumps(samp, indent=2))
+    (OUT_DIR / "india_mca_state_promoted.json").write_text(json.dumps(promoted, indent=2))
+    (OUT_DIR / "india_mca_state_promoted_30.json").write_text(json.dumps(samp, indent=2))
 
 
 if __name__ == "__main__":

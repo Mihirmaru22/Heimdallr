@@ -10,6 +10,7 @@ Tiers (Active ONLY, exact name_key, UNIQUE match within tier, never overwrites s
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -18,9 +19,12 @@ from pathlib import Path
 
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-india-cin/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.companies_house import name_key
 from app.kb.pdl import kb_dsn
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 PIN_RE = re.compile(r"\b([1-8]\d{5})\b")
 STATE_MAP = {
@@ -244,9 +248,9 @@ def main() -> None:
     proj = in_ex + out["new_total"]
     print(f"PROJECTED TOTAL (if all 3 pass >=28/30): {proj:,} / {len(cohort):,} ({100.0*proj/len(cohort):.2f}%)")
 
-    Path("/home/mihir/india_mca_dryrun.json").write_text(json.dumps(matches, indent=2))
-    Path("/home/mihir/india_mca_samples30.json").write_text(json.dumps(out, indent=2))
-    print("WROTE /home/mihir/india_mca_dryrun.json and /home/mihir/india_mca_samples30.json")
+    (OUT_DIR / "india_mca_dryrun.json").write_text(json.dumps(matches, indent=2))
+    (OUT_DIR / "india_mca_samples30.json").write_text(json.dumps(out, indent=2))
+    print(f"WROTE {OUT_DIR}/india_mca_dryrun.json and {OUT_DIR}/india_mca_samples30.json")
 
 
 if __name__ == "__main__":

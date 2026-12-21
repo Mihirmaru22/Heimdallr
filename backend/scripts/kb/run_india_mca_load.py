@@ -11,9 +11,12 @@ from pathlib import Path
 import httpx
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-india-cin/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.companies_house import name_key
 from app.kb.pdl import SCHEMA_SQL, kb_dsn
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 API_KEY = os.environ.get("DATA_GOV_IN_API_KEY", "").strip()
 if not API_KEY:
@@ -21,8 +24,8 @@ if not API_KEY:
 
 RESOURCE_ID = "4dbe5667-7b6b-41d7-82af-211562424d9a"
 LIMIT = 1000
-OFFSET_FILE = Path("/home/mihir/.india_mca_offset.txt")
-LOG_FILE = Path("/home/mihir/india_mca_load.log")
+OFFSET_FILE = OUT_DIR / ".india_mca_offset.txt"
+LOG_FILE = OUT_DIR / "india_mca_load.log"
 
 
 def log(msg: str) -> None:

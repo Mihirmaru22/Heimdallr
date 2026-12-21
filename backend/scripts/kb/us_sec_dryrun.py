@@ -10,6 +10,7 @@ Tiers (unique match per tier, never overwrites existing sec_cik):
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -18,8 +19,11 @@ from pathlib import Path
 
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-india-cin/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.pdl import kb_dsn
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 US_SUFFIXES = {
     "inc", "incorporated", "corp", "corporation", "llc", "llp", "lp", "ltd",
@@ -278,8 +282,8 @@ def main() -> None:
                 f"tk={r['ticker'][:5]:5s} | {r['city'][:14]:14s},{r['state'].upper():2s} | "
                 f"sec={r['sector'][:12]:12s} | sic={r['sic_desc'][:22]}"
             )
-    Path("/home/mihir/us_sec_dryrun.json").write_text(json.dumps(res, indent=2, default=str))
-    Path("/home/mihir/us_sec_samples30.json").write_text(json.dumps(samples, indent=2, default=str))
+    (OUT_DIR / "us_sec_dryrun.json").write_text(json.dumps(res, indent=2, default=str))
+    (OUT_DIR / "us_sec_samples30.json").write_text(json.dumps(samples, indent=2, default=str))
 
 
 if __name__ == "__main__":

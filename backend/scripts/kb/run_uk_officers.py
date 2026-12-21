@@ -9,16 +9,19 @@ from pathlib import Path
 import httpx
 import psycopg
 
-sys.path.insert(0, "/home/mihir/wt-gemma-hiring/backend")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
 from app.kb.pdl import kb_dsn
 from app.kb.people import SCHEMA_SQL
+
+# Where this script keeps its state, logs and JSON outputs (default: home folder).
+OUT_DIR = Path(os.environ.get("WEBDATA_KB_SCRIPT_DIR") or Path.home())
 
 KEY = os.environ.get("COMPANIES_HOUSE_API_KEY", "").strip()
 if not KEY:
     raise SystemExit("COMPANIES_HOUSE_API_KEY is missing")
 
-DONE_FILE = Path("/home/mihir/.uk_officers_done.txt")
-LOG_FILE = Path("/home/mihir/uk_officers.log")
+DONE_FILE = OUT_DIR / ".uk_officers_done.txt"
+LOG_FILE = OUT_DIR / "uk_officers.log"
 
 
 def log(msg: str) -> None:
