@@ -7,6 +7,7 @@ from app.kb.sp500 import (
     parse_sparql_cik_rows,
     parse_sparql_ticker_rows,
     pick_primary_website,
+    ticker_candidate_matches,
 )
 
 
@@ -89,3 +90,71 @@ def test_is_public_render_url_blocks_private_ips():
     assert asyncio.run(sp500._is_public_render_url("http://127.0.0.1/admin")) is False
     assert asyncio.run(sp500._is_public_render_url("http://169.254.169.254/latest/meta-data/")) is False
     assert asyncio.run(sp500._is_public_render_url("file:///etc/passwd")) is False
+
+
+def test_ticker_candidate_matches_blocks_recycled_tickers_acat_dave_mb_np():
+    # Recycled tickers with Wikidata labels (must all be rejected)
+    assert ticker_candidate_matches(
+        "NP Life Sciences Health Industry Group Inc.",
+        {"label": "Arctic Cat", "website": "http://www.arcticcat.com/"},
+    ) is False
+    assert ticker_candidate_matches(
+        "Dave Inc./DE",
+        {"label": "Famous Dave's", "website": "https://www.famousdaves.com/"},
+    ) is False
+    assert ticker_candidate_matches(
+        "MASTERBEEF GROUP",
+        {"label": "MINDBODY", "website": "https://mindbodyonline.com/"},
+    ) is False
+    assert ticker_candidate_matches(
+        "Neptune Insurance Holdings Inc.",
+        {"label": "Neenah, Inc.", "website": "https://www.neenah.com/"},
+    ) is False
+
+    # Same 4 recycled tickers without a cached Wikidata label (domain-stem fallback)
+    assert ticker_candidate_matches(
+        "NP Life Sciences Health Industry Group Inc.",
+        {"website": "http://www.arcticcat.com/"},
+    ) is False
+    assert ticker_candidate_matches(
+        "Dave Inc./DE",
+        {"website": "https://www.famousdaves.com/"},
+    ) is False
+    assert ticker_candidate_matches(
+        "MASTERBEEF GROUP",
+        {"website": "https://mindbodyonline.com/"},
+    ) is False
+    assert ticker_candidate_matches(
+        "Neptune Insurance Holdings Inc.",
+        {"website": "https://www.neenah.com/"},
+    ) is False
+
+    # Legitimate ticker matches (must be accepted)
+    assert ticker_candidate_matches(
+        "Apple Inc.",
+        {"label": "Apple", "website": "https://www.apple.com/"},
+    ) is True
+    assert ticker_candidate_matches(
+        "Acme Corp",
+        {"label": "Acme Corporation", "website": "https://www.acme.com/"},
+    ) is True
+    assert ticker_candidate_matches(
+        "Exxon Mobil Corp",
+        {"label": "ExxonMobil", "website": "https://corporate.exxonmobil.com/"},
+    ) is True
+    assert ticker_candidate_matches(
+        "MICRON TECHNOLOGY INC",
+        {"website": "https://www.micron.com/"},
+    ) is True
+
+
+def test_parse_sparql_ticker_rows_keeps_label():
+    rows = parse_sparql_ticker_rows([
+        {
+            "ticker": {"value": "cat"},
+            "item": {"value": "http://www.wikidata.org/entity/Q459965"},
+            "itemLabel": {"value": "Caterpillar Inc."},
+            "website": {"value": "https://www.caterpillar.com/"},
+        },
+    ])
+    assert rows["CAT"][0]["label"] == "Caterpillar Inc."
