@@ -106,6 +106,59 @@ def extract_std_cities(phones_text: str) -> set[str]:
     return out
 
 
+
+GOV_EDU_RE = re.compile(r"(?:\.gov(?:\.[a-z]{2})?|\.ac\.uk|\.nhs\.uk)$", re.IGNORECASE)
+
+
+def in_activity_contradicts(sector: str | None, activity: str | None) -> str | None:
+    """Flag clear sector vs MCA activity mismatches (manual review recommended: MCA tags can be stale)."""
+    if not sector or not activity:
+        return None
+    a = activity.lower().strip()
+    rules = [
+        ("finance", ("finance", "insurance"), {
+            "Food and agriculture", "Hospitality and travel", "Healthcare and pharma",
+            "Education", "Transport and logistics", "Automotive", "Manufacturing and industrial",
+            "Mining and materials", "Aerospace and defense", "Media and entertainment",
+            "Retail and consumer goods",
+        }),
+        ("agri", ("agriculture and allied",), {
+            "Technology", "Financial services", "Healthcare and pharma", "Education",
+            "Aerospace and defense", "Telecom", "Media and entertainment",
+        }),
+        ("construction", ("construction",), {
+            "Healthcare and pharma", "Education", "Financial services",
+            "Hospitality and travel", "Media and entertainment", "Food and agriculture",
+        }),
+        ("food_mfg", ("manufacturing (food stuffs)",), {
+            "Technology", "Financial services", "Healthcare and pharma", "Education",
+            "Automotive", "Aerospace and defense",
+        }),
+    ]
+    for label, prefixes, bad_sectors in rules:
+        if sector in bad_sectors and any(a.startswith(px) for px in prefixes):
+            return f"{label}({activity[:28]}) vs {sector}"
+    return None
+
+
+def in_quality_flags(
+    dom: str,
+    founded: int | None,
+    inc_year: int | None,
+    sector: str | None,
+    activity: str | None,
+) -> list[str]:
+    """Return rule flags for an India MCA link (inc_gap, gov_edu, activity_sector)."""
+    flags: list[str] = []
+    if founded is not None and inc_year is not None and inc_year > founded + 3:
+        flags.append("inc_gap")
+    if GOV_EDU_RE.search(dom):
+        flags.append("gov_edu")
+    if in_activity_contradicts(sector, activity):
+        flags.append("activity_sector")
+    return flags
+
+
 def main() -> None:
     dry1 = json.loads(Path("/home/mihir/india_mca_dryrun.json").read_text())
     dry2 = json.loads(Path("/home/mihir/india_mca_in_norm_dryrun.json").read_text())

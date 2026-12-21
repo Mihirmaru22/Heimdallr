@@ -13,7 +13,7 @@ import json
 import random
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import psycopg
@@ -61,6 +61,63 @@ def norm_state(s: str | None) -> str:
 
 def norm_city(s: str | None) -> str:
     return CITY_CLEAN_RE.sub("", (s or "").lower())
+
+
+
+GOV_EDU_RE = re.compile(r"(?:\.gov(?:\.[a-z]{2})?|\.ac\.uk|\.nhs\.uk)$", re.IGNORECASE)
+# Note: kb.sec_company has no incorporation date column, so inc_year > founded + 3 cannot be applied.
+# US SIC 6324 (Hospital & Medical Service Plans) is excluded from finance contradiction so health insurers pass.
+
+
+def us_sic_contradicts(sector: str | None, sic: str | None) -> str | None:
+    if not sector or not sic or len(sic.strip()) < 2:
+        return None
+    code = sic.strip()
+    if code == "6324" and sector == "Healthcare and pharma":
+        return None
+    rules = [
+        ("finance", ("60", "61", "62", "63", "64"), {
+            "Food and agriculture", "Hospitality and travel", "Healthcare and pharma",
+            "Education", "Transport and logistics", "Automotive", "Manufacturing and industrial",
+            "Mining and materials", "Aerospace and defense", "Media and entertainment",
+            "Retail and consumer goods",
+        }),
+        ("agri", ("01", "02", "07", "08", "09"), {
+            "Technology", "Financial services", "Healthcare and pharma", "Education",
+            "Telecom", "Aerospace and defense",
+        }),
+        ("mining", ("10", "12", "13", "14"), {
+            "Healthcare and pharma", "Education", "Hospitality and travel",
+            "Food and agriculture", "Retail and consumer goods", "Non-profit",
+        }),
+        ("food_drink", ("58",), {
+            "Technology", "Financial services", "Healthcare and pharma",
+            "Manufacturing and industrial", "Mining and materials", "Aerospace and defense",
+            "Telecom",
+        }),
+        ("health", ("80",), {
+            "Financial services", "Mining and materials", "Aerospace and defense",
+            "Automotive", "Energy and utilities", "Transport and logistics",
+            "Real estate and construction",
+        }),
+        ("education", ("82",), {
+            "Mining and materials", "Energy and utilities", "Manufacturing and industrial",
+            "Automotive", "Hospitality and travel", "Transport and logistics",
+            "Food and agriculture", "Aerospace and defense",
+        }),
+    ]
+    for label, prefixes, bad_sectors in rules:
+        if sector in bad_sectors and code.startswith(prefixes):
+            return f"{label}({code}) vs {sector}"
+    return None
+
+
+def us_quality_reject(dom: str, info: dict, cand: dict) -> str | None:
+    if GOV_EDU_RE.search(dom):
+        return "gov_edu"
+    if us_sic_contradicts(info.get("sector"), cand.get("sic")):
+        return "sic_sector"
+    return None
 
 
 def main() -> None:
@@ -126,6 +183,7 @@ def main() -> None:
                 })
             print(f"kb.sec_company distinct domains: {len(sec_by_dom):,}", flush=True)
 
+            rejected = Counter()
             tier_a = []
             matched_doms = set(existing)
             for dom, info in sorted(cohort.items()):
@@ -134,7 +192,10 @@ def main() -> None:
                 hits = sec_by_dom.get(dom)
                 if hits and len(hits) == 1:
                     h = hits[0]
-                    tier_a.append({**info, **h, "br_cities": sorted(info["br_cities"])[:3]})
+                    if rej := us_quality_reject(dom, info, h):
+                        rejected[rej] += 1
+                    else:
+                        tier_a.append({**info, **h, "br_cities": sorted(info["br_cities"])[:3]})
                     matched_doms.add(dom)
 
             # 2. Scan kb.sec_company for normalized name matches
@@ -176,7 +237,10 @@ def main() -> None:
                     hits = [c for c in cands if c["state"] == info["state"] and c["city_n"] == info["city"]]
                     if len(hits) == 1:
                         h = hits[0]
-                        tier_b.append({**info, **h, "br_cities": sorted(info["br_cities"])[:3]})
+                        if rej := us_quality_reject(dom, info, h):
+                            rejected[rej] += 1
+                        else:
+                            tier_b.append({**info, **h, "br_cities": sorted(info["br_cities"])[:3]})
                         matched_doms.add(dom)
                         continue
                 # Tier C: name + state (unique) + site branch city matches SEC city
@@ -185,7 +249,10 @@ def main() -> None:
                     if len(hits) == 1:
                         h = hits[0]
                         if h["city_n"] and len(h["city_n"]) >= 4 and h["city_n"] in info["br_cities"]:
-                            tier_c.append({**info, **h, "br_cities": sorted(info["br_cities"])[:3]})
+                            if rej := us_quality_reject(dom, info, h):
+                                rejected[rej] += 1
+                            else:
+                                tier_c.append({**info, **h, "br_cities": sorted(info["br_cities"])[:3]})
                             matched_doms.add(dom)
                         else:
                             tier_d_held += 1
@@ -195,6 +262,7 @@ def main() -> None:
     print(f"  sec_norm_city_st  : +{len(tier_b):,} NEW unique (name + city + state) matches")
     print(f"  sec_norm_state_pf : +{len(tier_c):,} NEW unique (name + state + branch_city proof) matches")
     print(f"  held_no_city_proof:  {tier_d_held:,}")
+    print(f"  rejected_by_rule  : {dict(rejected)}")
     tot_new = len(tier_a) + len(tier_b) + len(tier_c)
     print(f"PROJECTED US COHORT SEC LINKED: {tot_new:,} / {len(cohort):,} ({100.0*tot_new/len(cohort):.2f}%)")
 

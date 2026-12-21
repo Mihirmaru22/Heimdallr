@@ -13,7 +13,7 @@ import json
 import random
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import psycopg
@@ -85,6 +85,85 @@ def extract_uk_area_cities(phones_text: str) -> set[str]:
     return out
 
 
+
+GOV_EDU_RE = re.compile(r"(?:\.gov(?:\.[a-z]{2})?|\.ac\.uk|\.nhs\.uk)$", re.IGNORECASE)
+MANUAL_EXCLUDES = {("autodesk.co.uk", "02311487")}  # acquired subsidiary, not site owner
+UK_SIC_IGNORE_PREFIXES = ("6420", "7010", "7022", "9999", "7499", "8299")
+
+
+def uk_sic_contradicts(sector: str | None, sic_codes: list[str] | None) -> str | None:
+    """Return reason if all non-holding/non-dormant SIC codes clearly contradict sector."""
+    if not sector or not sic_codes:
+        return None
+    active = [
+        c.strip() for c in sic_codes
+        if c and c.strip() and not c.strip().startswith(UK_SIC_IGNORE_PREFIXES)
+    ]
+    if not active:
+        return None
+    rules = [
+        ("finance", lambda x: x.startswith(("641", "643", "649", "65", "66")), {
+            "Food and agriculture", "Hospitality and travel", "Healthcare and pharma",
+            "Education", "Transport and logistics", "Automotive", "Manufacturing and industrial",
+            "Mining and materials", "Aerospace and defense", "Media and entertainment",
+            "Retail and consumer goods",
+        }),
+        ("agri", lambda x: x.startswith(("01", "02", "03")), {
+            "Technology", "Financial services", "Healthcare and pharma", "Education",
+            "Aerospace and defense", "Telecom", "Media and entertainment",
+        }),
+        ("mining", lambda x: x.startswith(("05", "06", "07", "08", "09")), {
+            "Healthcare and pharma", "Education", "Hospitality and travel",
+            "Food and agriculture", "Non-profit", "Retail and consumer goods",
+        }),
+        ("construction", lambda x: x.startswith(("41", "42", "43")), {
+            "Healthcare and pharma", "Education", "Financial services",
+            "Hospitality and travel", "Media and entertainment", "Food and agriculture",
+        }),
+        ("hospitality", lambda x: x.startswith(("55", "56")), {
+            "Technology", "Financial services", "Manufacturing and industrial",
+            "Mining and materials", "Aerospace and defense", "Healthcare and pharma",
+            "Telecom", "Automotive",
+        }),
+        ("health", lambda x: x.startswith(("86", "87", "88")), {
+            "Financial services", "Manufacturing and industrial", "Mining and materials",
+            "Aerospace and defense", "Automotive", "Energy and utilities",
+            "Real estate and construction", "Transport and logistics",
+        }),
+        ("education", lambda x: x.startswith(("85",)), {
+            "Mining and materials", "Energy and utilities", "Manufacturing and industrial",
+            "Automotive", "Hospitality and travel", "Transport and logistics",
+            "Food and agriculture", "Aerospace and defense",
+        }),
+        ("legal_acct", lambda x: x.startswith(("69",)), {
+            "Food and agriculture", "Hospitality and travel", "Manufacturing and industrial",
+            "Mining and materials", "Transport and logistics", "Automotive",
+            "Healthcare and pharma", "Education",
+        }),
+        ("recruitment", lambda x: x.startswith(("78",)), {
+            "Food and agriculture", "Mining and materials", "Manufacturing and industrial",
+            "Hospitality and travel", "Energy and utilities",
+        }),
+    ]
+    for label, fn, bad_sectors in rules:
+        if sector in bad_sectors and all(fn(x) for x in active):
+            return f"{label}({','.join(active[:2])}) vs {sector}"
+    return None
+
+
+def uk_quality_reject(dom: str, info: dict, cand: dict) -> str | None:
+    if (dom, cand["company_number"]) in MANUAL_EXCLUDES:
+        return "manual_exclude"
+    if GOV_EDU_RE.search(dom):
+        return "gov_edu"
+    fnd, inc_yr = info.get("founded"), cand.get("inc_year")
+    if fnd is not None and inc_yr is not None and inc_yr > fnd + 3:
+        return "inc_gap"
+    if uk_sic_contradicts(info.get("sector"), cand.get("sic_codes")):
+        return "sic_sector"
+    return None
+
+
 def main() -> None:
     rng = random.Random(202612214)
     with (
@@ -99,14 +178,14 @@ def main() -> None:
                 SELECT coh.domain, p.name, p.city, l.sector
                 FROM coh
                 LEFT JOIN LATERAL (
-                    SELECT name, city FROM kb.pdl_company pc
+                    SELECT name, city, founded FROM kb.pdl_company pc
                     WHERE pc.domain = coh.domain ORDER BY pc.sector IS NULL LIMIT 1
                 ) p ON true
                 LEFT JOIN kb.company_label l ON l.domain = coh.domain
             """)
             cohort = {}
             in_cohort_already = 0
-            for dom, name, city, sector in cur.fetchall():
+            for dom, name, city, founded, sector in cur.fetchall():
                 if dom in already_linked:
                     in_cohort_already += 1
                     continue
@@ -116,7 +195,7 @@ def main() -> None:
                 cohort[dom] = {
                     "domain": dom, "name": name or "", "name_key": nk,
                     "city": norm_city(city), "city_raw": city or "",
-                    "sector": sector or "", "pcs": set(), "br_cities": set(), "phones": "",
+                    "sector": sector or "", "founded": founded, "pcs": set(), "br_cities": set(), "phones": "",
                 }
             tot_gb = in_cohort_already + len(cohort)
             print(f"GB cohort: {tot_gb:,} | already linked: {in_cohort_already:,} ({100.0*in_cohort_already/tot_gb:.2f}%) | unlinked: {len(cohort):,}", flush=True)
@@ -164,7 +243,7 @@ def main() -> None:
             print(f"Scanning 5.7M kb.uk_company (Active) for {len(wanted_nks):,} normalized UK name_keys...", flush=True)
             uk_by_nk: dict[str, list[dict]] = defaultdict(list)
             cur.execute("""
-                SELECT company_number, name, postcode, post_town, coalesce(sic_text[1], ''), status
+                SELECT company_number, name, postcode, post_town, coalesce(sic_text[1], ''), sic_codes, EXTRACT(YEAR FROM incorporated)::int, status
                 FROM kb.uk_company
                 WHERE status = 'Active'
             """)
@@ -172,19 +251,20 @@ def main() -> None:
                 batch = cur.fetchmany(100_000)
                 if not batch:
                     break
-                for num, name, pc, town, sic, _st in batch:
+                for num, name, pc, town, sic, sic_codes, inc_year, _st in batch:
                     nk = uk_name_key(name)
                     if nk in wanted_nks:
                         uk_by_nk[nk].append({
                             "company_number": num, "uk_name": name or "",
                             "pc": norm_pc(pc), "pc_raw": pc or "",
                             "town": norm_city(town), "town_raw": town or "",
-                            "sic": sic or "",
+                            "sic": sic or "", "sic_codes": sic_codes or [], "inc_year": inc_year,
                         })
 
     tier_a = []  # norm_name + exact postcode (unique Active)
     tier_b = []  # norm_name + exact town/city (unique Active, city len >= 4, nk len >= 6)
     tier_c = []  # norm_name + unique Active + UK phone area-code proof (nk len >= 6)
+    rejected = Counter()
     for _dom, info in sorted(cohort.items()):
         nk = info["name_key"]
         cands = uk_by_nk.get(nk)
@@ -195,7 +275,10 @@ def main() -> None:
             hits = [c for c in cands if c["pc"] and c["pc"] in info["pcs"]]
             if len(hits) == 1:
                 c = hits[0]
-                tier_a.append({**info, **c, "pcs": sorted(info["pcs"])[:2], "br_cities": sorted(info["br_cities"])[:2]})
+                if rej := uk_quality_reject(_dom, info, c):
+                    rejected[rej] += 1
+                else:
+                    tier_a.append({**info, **c, "pcs": sorted(info["pcs"])[:2], "br_cities": sorted(info["br_cities"])[:2]})
                 continue
         # Tier B: city/town (branch or PDL city)
         site_cities = set(info["br_cities"])
@@ -205,20 +288,27 @@ def main() -> None:
             hits = [c for c in cands if c["town"] and c["town"] in site_cities]
             if len(hits) == 1:
                 c = hits[0]
-                tier_b.append({**info, **c, "pcs": sorted(info["pcs"])[:2], "br_cities": sorted(site_cities)[:2]})
+                if rej := uk_quality_reject(_dom, info, c):
+                    rejected[rej] += 1
+                else:
+                    tier_b.append({**info, **c, "pcs": sorted(info["pcs"])[:2], "br_cities": sorted(site_cities)[:2]})
                 continue
         # Tier C: unique Active in whole UK + phone area-code matches registered town
         if len(cands) == 1 and len(nk) >= 6:
             c = cands[0]
             area_cities = extract_uk_area_cities(info["phones"])
             if c["town"] and any(ac in c["town"] for ac in area_cities):
-                tier_c.append({**info, **c, "pcs": sorted(info["pcs"])[:2], "br_cities": sorted(area_cities)[:2]})
+                if rej := uk_quality_reject(_dom, info, c):
+                    rejected[rej] += 1
+                else:
+                    tier_c.append({**info, **c, "pcs": sorted(info["pcs"])[:2], "br_cities": sorted(area_cities)[:2]})
 
     print("\n=== UK COMPANIES HOUSE SUFFIX-NORM DRY-RUN SUMMARY (ZERO DB WRITES) ===")
     print(f"Already linked GB cohort: {in_cohort_already:,} / {tot_gb:,} ({100.0*in_cohort_already/tot_gb:.2f}%)")
     print(f"  uk_norm_postcode  : +{len(tier_a):,} NEW unique Active matches")
     print(f"  uk_norm_city_pf   : +{len(tier_b):,} NEW unique Active matches")
     print(f"  uk_norm_std_proof : +{len(tier_c):,} NEW unique Active matches")
+    print(f"  rejected_by_rule  : {dict(rejected)}")
     tot_new = len(tier_a) + len(tier_b) + len(tier_c)
     proj = in_cohort_already + tot_new
     print(f"PROJECTED GB COHORT LINKED: {proj:,} / {tot_gb:,} ({100.0*proj/tot_gb:.2f}%)")
