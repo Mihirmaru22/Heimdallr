@@ -642,6 +642,57 @@ def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550,
         print(f"Loaded {u:,} UK Companies House officer rows into kb.company_person.")
 
 
+def kb_link_india_cin(sample: int = 20) -> None:
+    import time
+
+    import psycopg
+
+    from app.kb import register_link
+    from app.kb.pdl import kb_dsn
+
+    t0 = time.monotonic()
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        res = register_link.link_india_cin_from_pages(conn, sample_n=sample)
+    print(
+        f"India CIN linking finished in {time.monotonic() - t0:.1f}s: "
+        f"found={res['cins_found_valid']:,}, saved={res['saved']:,}, "
+        f"pruned={res['pruned_invalid_existing']:,}, cohort={res['cohort']}, "
+        f"rejected={res['rejected']}",
+        flush=True,
+    )
+    if res["sample"]:
+        print(f"Sample {len(res['sample'])} India CIN links:")
+        for row in res["sample"]:
+            print(f"  {row['domain']} | {row['cin']} | {row['source_url']} | {row['evidence']}")
+
+
+def kb_extract_reg_links(sample: int) -> None:
+    import time
+
+    import psycopg
+
+    from app.kb import register_link
+    from app.kb.pdl import kb_dsn
+
+    t0 = time.monotonic()
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        res = register_link.link_from_crawled_pages(conn, sample_n=200)
+        rows = conn.execute(
+            """SELECT l.domain, l.registry, l.reg_id,
+                      coalesce(u.name, s.name, l.evidence), l.source_url
+               FROM kb.domain_register_link l
+               LEFT JOIN kb.uk_company u ON l.registry = 'uk_company' AND u.company_number = l.reg_id
+               LEFT JOIN kb.sec_company s ON l.registry = 'sec_cik' AND s.cik = l.reg_id::bigint
+               WHERE l.source = 'site_footer'
+               ORDER BY md5(l.domain || ':' || l.reg_id)
+               LIMIT %s""",
+            (sample,),
+        ).fetchall()
+    print(f"Site-footer register extraction in {time.monotonic() - t0:.1f}s: {res['counts']}")
+    for dom, reg_name, rid, rname, url in rows:
+        print(f"  {dom} | {reg_name} | {rid} | {rname} | {url}")
+
+
 def kb_link_registers(refresh: bool) -> None:
     import time
     from pathlib import Path
@@ -1510,6 +1561,10 @@ def main() -> None:
     p.add_argument("--sec-officers", action="store_true", help="also load SEC Form 4 executives & directors")
     p.add_argument("--limit", type=int, default=550, help="max SEC/UK entities per officer scan (default 550)")
     p.add_argument("--uk-officers", action="store_true", help="also load UK CH officers if API key set")
+    p = sub.add_parser("kb-link-india-cin", help="extract & validate India CIN across all crawled pages")
+    p.add_argument("--sample", type=int, default=20, help="sample CIN rows to print (default 20)")
+    p = sub.add_parser("kb-extract-reg-links", help="extract and validate UK/CIN/SEC numbers from site footers")
+    p.add_argument("--sample", type=int, default=20, help="random validated rows to print (default 20)")
     p = sub.add_parser("kb-link-registers", help="two-signal link of UK CH, CIN, and GLEIF LEI to domains")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata LEI SPARQL")
     p = sub.add_parser("kb-link-sec", help="resolve domains/QIDs for all listed SEC issuers via Wikidata")
@@ -1596,6 +1651,10 @@ def main() -> None:
         return kb_load_mca(args.file, args.force)
     if args.cmd == "kb-load-people":
         return kb_load_people(args.refresh, args.sec_officers, args.limit, args.uk_officers)
+    if args.cmd == "kb-link-india-cin":
+        return kb_link_india_cin(args.sample)
+    if args.cmd == "kb-extract-reg-links":
+        return kb_extract_reg_links(args.sample)
     if args.cmd == "kb-link-registers":
         return kb_link_registers(args.refresh)
     if args.cmd == "kb-link-sec":
