@@ -109,7 +109,7 @@ def _create_profile_table(conn, name: str) -> None:
 
 
 def _ensure_prereq_tables(conn) -> None:
-    from app.kb import classify, gleif, hiring, people, register_link, tech
+    from app.kb import classify, gleif, hiring, india_mca, people, register_link, tech
 
     conn.execute(classify.SCHEMA_SQL)
     conn.execute(tech.SCHEMA_SQL)
@@ -118,6 +118,7 @@ def _ensure_prereq_tables(conn) -> None:
     conn.execute(gleif.PARENT_SCHEMA_SQL)
     conn.execute(hiring.SCHEMA_SQL)
     conn.execute(people.SCHEMA_SQL)
+    conn.execute(india_mca.ENSURE_SQL)
 
 
 def refresh_company_profile(conn) -> dict[str, int]:

@@ -12,6 +12,7 @@ import httpx
 import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # backend/
+from app.kb import india_mca
 from app.kb.companies_house import name_key
 from app.kb.pdl import SCHEMA_SQL, kb_dsn
 
@@ -59,27 +60,7 @@ def parse_float(raw: str | None) -> float | None:
 
 def create_table(conn) -> None:
     conn.execute(SCHEMA_SQL)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS kb.in_company (
-               cin text PRIMARY KEY,
-               name text NOT NULL,
-               name_key text,
-               status text,
-               company_class text,
-               listing_status text,
-               category text,
-               sub_category text,
-               roc text,
-               registered_at date,
-               authorized_capital double precision,
-               paidup_capital double precision,
-               nic_code text,
-               activity text,
-               state text,
-               address text,
-               indian_or_foreign text
-           )"""
-    )
+    conn.execute(india_mca.ENSURE_SQL)
 
 
 def norm_row(r: dict) -> tuple | None:
