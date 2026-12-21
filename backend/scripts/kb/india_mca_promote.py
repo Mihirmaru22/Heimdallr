@@ -152,10 +152,12 @@ def in_quality_flags(
     sector: str | None,
     activity: str | None,
 ) -> list[str]:
-    """Return rule flags for an India MCA link (inc_gap, gov_edu, activity_sector)."""
+    """Return rule flags for an India MCA link (newco_recent, gov_edu, activity_sector).
+    Note: keep real Indian .gov.in SGC state corporations; do not delete on noisy MCA activity.
+    """
     flags: list[str] = []
-    if founded is not None and inc_year is not None and inc_year > founded + 3:
-        flags.append("inc_gap")
+    if founded is not None and inc_year is not None and inc_year >= 2025 and inc_year - founded >= 3:
+        flags.append("newco_recent")
     if GOV_EDU_RE.search(dom):
         flags.append("gov_edu")
     if in_activity_contradicts(sector, activity):
