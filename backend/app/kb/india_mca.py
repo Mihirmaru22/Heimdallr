@@ -19,6 +19,28 @@ COLUMNS = (
     "nic_code", "activity", "state", "address", "email_domain",
 )
 
+# One shape for kb.in_company, whichever loader fills it: this module (bulk CSV/ZIP, via the CLI) or
+# scripts/kb/run_india_mca_load.py (data.gov.in API, adds listing_status and indian_or_foreign).
+# kb.company_profile reads it, so the profile build creates it empty when no load has run (ENSURE_SQL).
+TABLE_SQL = """
+    CREATE TABLE {if_not_exists} kb.{name} (
+        cin text PRIMARY KEY, name text NOT NULL, name_key text,
+        status text, company_class text, listing_status text, category text, sub_category text,
+        roc text, registered_at date, authorized_capital double precision,
+        paidup_capital double precision, nic_code text, activity text,
+        state text, address text, indian_or_foreign text, email_domain text
+    )"""
+ENSURE_SQL = (
+    "CREATE SCHEMA IF NOT EXISTS kb;\n"
+    + TABLE_SQL.format(name=TABLE, if_not_exists="IF NOT EXISTS")
+    + ";\n"
+    # a table made by an older loader misses some columns: add them, never drop
+    + "".join(
+        f"ALTER TABLE kb.{TABLE} ADD COLUMN IF NOT EXISTS {col} text;\n"
+        for col in ("listing_status", "indian_or_foreign", "email_domain")
+    )
+)
+
 
 def _norm_key(k: str) -> str:
     return re.sub(r"[^a-z0-9_]", "", k.lower())
@@ -126,14 +148,7 @@ def load(path: Path, dsn: str | None = None, force: bool = False,
         with conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
             cur.execute(f"DROP TABLE IF EXISTS kb.{TABLE}_load")
-            cur.execute(f"""
-                CREATE TABLE kb.{TABLE}_load (
-                    cin text PRIMARY KEY, name text NOT NULL, name_key text,
-                    status text, company_class text, category text, sub_category text,
-                    roc text, registered_at date, authorized_capital double precision,
-                    paidup_capital double precision, nic_code text, activity text,
-                    state text, address text, email_domain text
-                )""")
+            cur.execute(TABLE_SQL.format(name=f"{TABLE}_load", if_not_exists=""))
             seen: set[str] = set()
             with cur.copy(f"COPY kb.{TABLE}_load ({', '.join(COLUMNS)}) FROM STDIN") as copy:
                 for row in iter_rows(path):

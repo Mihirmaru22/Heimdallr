@@ -1,6 +1,7 @@
 """All settings come from the environment (or a .env file); every limit has a safe default."""
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -66,6 +67,10 @@ class Settings(BaseSettings):
     google_ai_api_key: SecretStr = SecretStr("")
     google_models: list[str] = Field(default_factory=lambda: ["gemma-4-31b-it", "gemma-4-26b-a4b-it"])
     google_allow_gemini: bool = False
+    groq_api_key: SecretStr = SecretStr("")
+    groq_models: list[str] = Field(default_factory=lambda: ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
+    # While this file exists an eval is running, and the Brahman Gemma/Groq loop pauses (app/kb/gemma_profile.py).
+    eval_flag_path: str = str(Path.home() / ".eval_running.flag")
 
     # Job limits (org overrides can only lower these)
     max_pages_per_job: int = 2000
