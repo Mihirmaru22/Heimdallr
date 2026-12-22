@@ -534,3 +534,88 @@ def test_a_site_with_addresses_in_two_countries_is_left_out_as_not_confirmed(db_
         "country not confirmed: could not confirm it is based in GB: structured addresses in several countries: "
         f"US on {url('westwind.test', '/contact.html')}; GB on {url('westwind.test', '/about.html')}")
     assert records(job_id, org_id) == []
+
+
+def test_resolve_entities_handles_homeless_evidence_and_scorecard_reports_quota_and_search(db_clean, crawl_env):
+    import asyncio
+
+    from app.crawl.runner import CrawlRunner
+    from app.discovery.entities import Resolution
+    from app.models import Evidence
+    from app.services.scorecard import score_job
+    from app.spec.models import ExtractionSpec
+
+    url = crawl_env["url"]
+    spec_dict = ExtractionSpec.model_validate({
+        "entity": "company",
+        "fields": FIELDS,
+        "crawl": {"start_urls": [], "max_pages": 10, "max_depth": 1},
+        "discovery": {"providers": ["case_studies"], "technology": "AcmeDB", "countries": ["US"]},
+    }).model_dump(mode="json")
+    job_id, org_id = make_job([], discovery={"providers": ["case_studies"], "technology": "AcmeDB",
+                                              "countries": ["US"]})
+    r = CrawlRunner(job_id, org_id, ExtractionSpec.model_validate(spec_dict), resolver=crawl_env["resolver"])
+
+    class StubResolver:
+        problems: list[str] = []
+
+        async def resolve(self, company, website=""):
+            if company == "Acme Security":
+                return Resolution(country="US", website=url("acme-security.test"),
+                                  by="registry: wikidata", detail="Q1")
+            return Resolution(country="US", website=url("globex.test"), by="registry: gleif", detail="L1")
+
+    r.entity_resolver = StubResolver()
+    # One homeless proof row saved via save_evidence (vendor_archive) and one pre-existing in DB (News article).
+    r.save_evidence("vendor_archive", [{
+        "company": "Acme Security", "product": "AcmeDB", "quote": "Acme Security uses AcmeDB.",
+        "url": "https://vendor.test/story", "evidence_date": "", "source_type": "Vendor case study",
+        "relationship": "uses", "judged_by": "rules", "strength": 0.9, "verdict": "Confirmed",
+        "kept": True, "reason": "", "website": "",
+    }])
+    with session_scope(org_id) as db:
+        db.add(Evidence(
+            org_id=org_id, job_id=job_id, company="Globex Corp", website="", product="AcmeDB",
+            quote="Globex Corp uses AcmeDB.", url="https://news.test/globex", evidence_date="",
+            source_type="News article", relationship="uses", judged_by="rules", strength=0.8,
+            verdict="Likely", kept=True, reason="",
+        ))
+        job = db.get(CrawlJob, job_id)
+        job.counters = {"quota_cut": 1, "search_calls.keenable.answered": 12, "search_calls.keenable.failed": 1}
+
+    notes: list[str] = []
+    added = asyncio.run(r._resolve_entities([[]], notes))
+    by_name = {res.hint["company_name"]: res for res in added}
+    assert by_name["Acme Security"].method == "vendor_archive"
+    assert by_name["Acme Security"].url == url("acme-security.test")
+    assert by_name["Globex Corp"].method == "news"
+    assert by_name["Globex Corp"].url == url("globex.test")
+
+    with session_scope(org_id) as db:
+        card = score_job(db, job_id)
+    assert card["status"] == "quota-cut (invalid)"
+    assert card["search calls"] == "total 13: answered 12, failed 1"
+    assert card["search calls: keenable"] == "total 13: answered 12, failed 1"
+
+
+def test_a_page_saved_twice_keeps_the_first_save_and_does_not_fail_the_job(db_clean, crawl_env):
+    # A page whose reading outlasted its lease was read again by a second worker; its second save failed the
+    # job on fetched_pages_url_id_key (veeva-india on PR #41, 2026-12-08).
+    from types import SimpleNamespace
+
+    from app.crawl.runner import CrawlRunner
+
+    url = crawl_env["url"]
+    job_id, org_id = make_job([])
+    with session_scope(org_id) as db:
+        spec = ExtractionSpec.model_validate(db.get(ExtractionSchema, db.get(CrawlJob, job_id).schema_id).spec)
+    r = CrawlRunner(job_id, org_id, spec, resolver=crawl_env["resolver"])
+    r.add_urls([{"url": url("acme-security.test", "/"), "method": "seed"}])
+    r.busy_hosts = {}
+    row = r.claim_fair()
+    result = SimpleNamespace(status=200, content_type="text/html", body=b"x", sha256="0" * 64, fetch_mode="http")
+    r._save_page(row.id, row.url, result, SimpleNamespace(title="first", text="a"), {})
+    r._save_page(row.id, row.url, result, SimpleNamespace(title="second", text="b"), {})
+    with session_scope(org_id) as db:
+        pages = db.execute(select(FetchedPage).where(FetchedPage.url_id == row.id)).scalars().all()
+    assert [p.title for p in pages] == ["first"]
