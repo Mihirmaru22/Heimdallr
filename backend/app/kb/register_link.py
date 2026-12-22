@@ -579,16 +579,19 @@ def link_india_cin_from_pages(conn, sample_n: int = 20) -> dict:
                 for dom, url, text in batch:
                     scan_text(dom, url, text, footer_first=True)
 
-    # Prune any previously stored structurally invalid india_cin rows
+    # Prune only previously stored site_footer rows that fail structural CIN validation
+    # (never delete rows written by other sources/methods such as LLPINs or MCA matching).
     existing_in = conn.execute(
-        "SELECT domain, reg_id FROM kb.domain_register_link WHERE registry = 'india_cin'"
+        "SELECT domain, reg_id FROM kb.domain_register_link "
+        "WHERE registry = 'india_cin' AND link_method = 'site_footer' AND source = 'site_footer'"
     ).fetchall()
     bad_existing = [(d, r) for d, r in existing_in if not validate_india_cin(r)[0]]
     if bad_existing:
         with conn.cursor() as cur:
             cur.executemany(
                 "DELETE FROM kb.domain_register_link "
-                "WHERE domain = %s AND registry = 'india_cin' AND reg_id = %s",
+                "WHERE domain = %s AND registry = 'india_cin' AND reg_id = %s "
+                "AND link_method = 'site_footer' AND source = 'site_footer'",
                 bad_existing,
             )
 
