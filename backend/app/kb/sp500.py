@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import re
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -147,6 +148,65 @@ def parse_sparql_cik_rows(bindings: Sequence[dict]) -> dict[int, dict]:
     return out
 
 
+
+_TICKER_NAME_STOP = frozenset({
+    "the", "and", "of", "for", "in", "on", "at", "to", "a", "an", "co", "company",
+    "inc", "incorporated", "corp", "corporation", "ltd", "limited", "plc", "llp",
+    "lp", "llc", "group", "holdings", "holding", "international", "global", "common",
+    "stock", "class", "shares", "new", "sa", "ag", "bv", "nv", "gmbh", "de", "can",
+})
+
+
+def _issuer_tokens(text: str) -> list[str]:
+    """Return ordered distinctive normalised company-name tokens."""
+    cleaned = re.sub(r"/[a-z]{2,3}/?$", " ", (text or "").lower())
+    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned)
+    return [t for t in cleaned.split() if len(t) >= 2 and t not in _TICKER_NAME_STOP]
+
+
+def ticker_candidate_matches(sec_name: str, candidate: dict) -> bool:
+    """Require normalised company-name token overlap before accepting a Wikidata ticker fallback.
+
+    Protects against recycled stock tickers (e.g. ACAT, DAVE, MB, NP) stamping a delisted
+    company's website onto an unrelated new SEC issuer.
+    """
+    sec_toks = _issuer_tokens(sec_name)
+    if not sec_toks:
+        return False
+    wd_label = (candidate.get("label") or "").strip()
+    if wd_label:
+        wd_toks = _issuer_tokens(wd_label)
+        if not wd_toks:
+            return False
+        sec_flat = "".join(sec_toks)
+        wd_flat = "".join(wd_toks)
+        if sec_flat == wd_flat:
+            return True
+        if sec_toks[0] == wd_toks[0]:
+            return True
+        overlap = set(sec_toks) & set(wd_toks)
+        if len(overlap) >= 2:
+            return True
+        return len(overlap) / len(set(sec_toks) | set(wd_toks)) >= 0.6
+
+    # Fallback for cached ticker rows without a Wikidata label: require registrable-domain overlap.
+    site = (candidate.get("website") or "").strip().lower()
+    if not site:
+        return False
+    host = re.sub(r"^https?://", "", site).split("/", 1)[0]
+    host = re.sub(r"^www\.", "", host)
+    stem = re.sub(r"[^a-z0-9]", "", host.split(".", 1)[0])
+    if not stem:
+        return False
+    first = sec_toks[0]
+    # Exact first-token start prevents "Dave Inc." matching "famousdaves.com" while keeping "apple.com".
+    if len(first) >= 3 and stem.startswith(first):
+        return True
+    if len(stem) >= 4 and first.startswith(stem):
+        return True
+    return len("".join(sec_toks)) >= 3 and stem == "".join(sec_toks)
+
+
 def parse_sparql_ticker_rows(bindings: Sequence[dict]) -> dict[str, list[dict]]:
     """Aggregate Wikidata NYSE/NASDAQ P414/P249 SPARQL JSON bindings into ticker -> candidates."""
     out: dict[str, list[dict]] = {}
@@ -159,6 +219,7 @@ def parse_sparql_ticker_rows(bindings: Sequence[dict]) -> dict[str, list[dict]]:
         qid = item_url.rsplit("/", 1)[-1] if item_url.rsplit("/", 1)[-1].startswith("Q") else ""
         out.setdefault(ticker, []).append({
             "qid": qid,
+            "label": row.get("itemLabel", {}).get("value", "").strip(),
             "website": site,
             "description": row.get("desc", {}).get("value", "").strip(),
             "industry": row.get("industryLabel", {}).get("value", "").strip(),
@@ -208,10 +269,11 @@ def fetch_wikidata(ciks: Sequence[int], user_agent: str, cache_path: Path | None
                 time.sleep(1.0)
 
         q_ex = (
-            "SELECT ?ticker ?item ?website WHERE {"
+            "SELECT ?ticker ?item ?itemLabel ?website WHERE {"
             " VALUES ?ex { wd:Q13677 wd:Q82059 }"
             " ?item p:P414 ?st . ?st ps:P414 ?ex ; pq:P249 ?ticker ."
-            " ?item wdt:P856 ?website . }"
+            " ?item wdt:P856 ?website ."
+            ' SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } }'
         )
         by_ticker = parse_sparql_ticker_rows(_sparql_post(client, q_ex))
 
@@ -608,7 +670,10 @@ def link_sec_domains(conn, data_dir: Path, user_agent: str = "HeimdallrKB/1.0",
         urls = list(wd.get("websites") or [])
         qid = wd.get("qid") or ""
         if not urls and tk:
-            tk_rows = by_ticker.get(tk, []) + by_ticker.get(tk.replace(".", "-"), [])
+            tk_rows = [
+                c for c in (by_ticker.get(tk, []) + by_ticker.get(tk.replace(".", "-"), []))
+                if ticker_candidate_matches(name, c)
+            ]
             urls = [c["website"] for c in tk_rows]
             if not qid and tk_rows:
                 qid = tk_rows[0].get("qid") or ""
