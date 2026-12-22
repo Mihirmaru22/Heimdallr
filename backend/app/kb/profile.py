@@ -14,12 +14,14 @@ PROFILE_COLS = (
     "sp500_symbol", "sec_cik", "sec_ticker", "sic", "sic_description",
     "uk_company_number", "uk_status", "uk_incorporated",
     "gleif_lei", "gleif_status", "parent_lei", "ultimate_parent_lei", "parent_name", "ultimate_parent_name",
-    "india_cin", "legal_entities",
+    "india_cin", "in_status", "in_company_class", "in_listing_status",
+    "in_registered_at", "in_paidup_capital", "in_nic_code", "in_activity",
+    "legal_entities",
     "annual_revenue", "revenue_form", "revenue_end", "sec_audited",
     "uk_net_assets", "uk_turnover", "uk_employees",
     "usaspending_obligated", "usaspending_subsidiary_obligated", "usaspending_awards",
     "company_phone_count", "branch_phone_count", "clean_email_count", "branch_count",
-    "open_jobs", "ats", "leadership_count",
+    "open_jobs", "hiring_status", "ats", "leadership_count",
     "techs", "verified_tools", "compliance", "countries", "hiring_departments", "sources",
 )
 
@@ -70,6 +72,13 @@ def _create_profile_table(conn, name: str) -> None:
             parent_name text,
             ultimate_parent_name text,
             india_cin text,
+            in_status text,
+            in_company_class text,
+            in_listing_status text,
+            in_registered_at date,
+            in_paidup_capital double precision,
+            in_nic_code text,
+            in_activity text,
             legal_entities jsonb NOT NULL DEFAULT '[]'::jsonb,
             annual_revenue double precision,
             revenue_form text,
@@ -86,6 +95,7 @@ def _create_profile_table(conn, name: str) -> None:
             clean_email_count integer NOT NULL DEFAULT 0,
             branch_count integer NOT NULL DEFAULT 0,
             open_jobs integer NOT NULL DEFAULT 0,
+            hiring_status text NOT NULL DEFAULT 'unknown',
             ats text,
             leadership_count integer NOT NULL DEFAULT 0,
             techs text[] NOT NULL DEFAULT '{{}}',
@@ -99,7 +109,7 @@ def _create_profile_table(conn, name: str) -> None:
 
 
 def _ensure_prereq_tables(conn) -> None:
-    from app.kb import classify, gleif, hiring, people, register_link, tech
+    from app.kb import classify, gleif, hiring, india_mca, people, register_link, tech
 
     conn.execute(classify.SCHEMA_SQL)
     conn.execute(tech.SCHEMA_SQL)
@@ -108,6 +118,7 @@ def _ensure_prereq_tables(conn) -> None:
     conn.execute(gleif.PARENT_SCHEMA_SQL)
     conn.execute(hiring.SCHEMA_SQL)
     conn.execute(people.SCHEMA_SQL)
+    conn.execute(india_mca.ENSURE_SQL)
 
 
 def refresh_company_profile(conn) -> dict[str, int]:
@@ -131,10 +142,26 @@ def refresh_company_profile(conn) -> dict[str, int]:
             ORDER BY domain, (iso2 = 'US') DESC, founded NULLS LAST
         ),
         sec AS (
-            SELECT DISTINCT ON (domain) domain, cik, ticker, name, sic, sic_description, city, state
-            FROM kb.sec_company
-            WHERE domain IS NOT NULL
-            ORDER BY domain, rank NULLS LAST, cik
+            SELECT DISTINCT ON (domain) domain, cik, ticker, name, sic, sic_description, city, state, src
+            FROM (
+                SELECT domain, cik, ticker, name, sic, sic_description, city, state,
+                       'kb.sec_company' AS src, 1 AS prio, rank
+                FROM kb.sec_company
+                WHERE domain IS NOT NULL
+                UNION ALL
+                SELECT l.domain, s.cik, s.ticker, s.name, s.sic, s.sic_description, s.city, s.state,
+                       l.link_method AS src,
+                       CASE l.link_method
+                           WHEN 'sec_exact_domain' THEN 2
+                           WHEN 'us_norm+city+state' THEN 3
+                           ELSE 4
+                       END AS prio,
+                       s.rank
+                FROM kb.domain_register_link l
+                JOIN kb.sec_company s
+                  ON l.registry = 'sec_cik' AND l.reg_id ~ '^[0-9]+$' AND s.cik = l.reg_id::int
+            ) s_all
+            ORDER BY domain, prio, rank NULLS LAST, cik
         ),
         sp AS (
             SELECT DISTINCT ON (domain) domain, symbol, name
@@ -146,7 +173,7 @@ def refresh_company_profile(conn) -> dict[str, int]:
             SELECT DISTINCT ON (domain) domain, reg_id AS company_number, link_method, source_url
             FROM kb.domain_register_link
             WHERE registry = 'uk_company'
-            ORDER BY domain, (link_method = 'reg_number_on_site') DESC, reg_id
+            ORDER BY domain, (link_method IN ('site_footer', 'reg_number_on_site')) DESC, reg_id
         ),
         gl_link AS (
             SELECT DISTINCT ON (domain) domain, reg_id AS lei, link_method, source_url
@@ -165,12 +192,19 @@ def refresh_company_profile(conn) -> dict[str, int]:
             FROM (
                 SELECT DISTINCT domain, 'sec' AS registry, cik::text AS id, name
                 FROM kb.sec_company WHERE domain IS NOT NULL
+                UNION
+                SELECT DISTINCT l.domain, 'sec' AS registry, s.cik::text AS id, s.name
+                FROM kb.domain_register_link l
+                JOIN kb.sec_company s
+                  ON l.registry = 'sec_cik' AND l.reg_id ~ '^[0-9]+$' AND s.cik = l.reg_id::int
                 UNION ALL
                 SELECT DISTINCT l.domain, l.registry, l.reg_id AS id,
-                       coalesce(u.name, g.legal_name, l.evidence) AS name
+                       coalesce(u.name, g.legal_name, i.name, l.evidence) AS name
                 FROM kb.domain_register_link l
                 LEFT JOIN kb.uk_company u ON l.registry = 'uk_company' AND u.company_number = l.reg_id
                 LEFT JOIN kb.gleif_company g ON l.registry = 'gleif' AND g.lei = l.reg_id
+                LEFT JOIN kb.in_company i ON l.registry = 'india_cin' AND i.cin = l.reg_id
+                WHERE l.registry <> 'sec_cik'
             ) sub
             CROSS JOIN LATERAL jsonb_strip_nulls(
                 jsonb_build_object('registry', registry, 'id', id, 'name', name)
@@ -236,7 +270,8 @@ def refresh_company_profile(conn) -> dict[str, int]:
             coalesce(
                 pdl.country,
                 CASE WHEN sec.cik IS NOT NULL THEN 'united states'
-                     WHEN uk.company_number IS NOT NULL THEN 'united kingdom' END
+                     WHEN uk.company_number IS NOT NULL THEN 'united kingdom'
+                     WHEN cin.cin IS NOT NULL THEN 'india' END
             ),
             coalesce(
                 pdl.iso2,
@@ -245,9 +280,13 @@ def refresh_company_profile(conn) -> dict[str, int]:
                      WHEN cin.cin IS NOT NULL THEN 'IN' END
             ),
             coalesce(pdl.city, sec.city, ukc.post_town),
-            coalesce(pdl.state, sec.state),
+            coalesce(pdl.state, sec.state, inc.state),
             pdl.size,
-            coalesce(pdl.founded, EXTRACT(YEAR FROM ukc.incorporated)::int),
+            coalesce(
+                pdl.founded,
+                EXTRACT(YEAR FROM ukc.incorporated)::int,
+                EXTRACT(YEAR FROM inc.registered_at)::int
+            ),
             coalesce(hp.found, false),
             hp.url,
             CASE
@@ -289,6 +328,13 @@ def refresh_company_profile(conn) -> dict[str, int]:
             gp_d.legal_name,
             gp_u.legal_name,
             cin.cin,
+            inc.status,
+            inc.company_class,
+            inc.listing_status,
+            inc.registered_at,
+            inc.paidup_capital,
+            inc.nic_code,
+            inc.activity,
             coalesce(le.legal_entities, '[]'::jsonb),
             sf.annual_revenue,
             sf.revenue_form,
@@ -306,6 +352,9 @@ def refresh_company_profile(conn) -> dict[str, int]:
              + coalesce(bra.br_email_count, 0))::int,
             coalesce(bra.branch_count, 0),
             coalesce(hir.total_open_jobs, 0),
+            coalesce(nullif(hir.hiring_status, 'unknown'),
+                     CASE WHEN hir.total_open_jobs > 0 THEN 'open_roles'
+                          WHEN hir.domain IS NOT NULL THEN 'no_open_roles' ELSE 'unknown' END),
             hir.ats,
             coalesce(ppl.cnt, 0),
             coalesce(ta.techs, '{{}}'::text[]),
@@ -320,13 +369,14 @@ def refresh_company_profile(conn) -> dict[str, int]:
                 'pdl', CASE WHEN pdl.domain IS NOT NULL THEN 'kb.pdl_company' END,
                 'homepage', CASE WHEN hp.domain IS NOT NULL THEN coalesce(hp.crawl, 'homepage') END,
                 'label', lbl.model,
-                'sec', CASE WHEN sec.cik IS NOT NULL THEN 'kb.sec_company' END,
+                'sec', sec.src,
                 'sec_fin', CASE WHEN sf.cik IS NOT NULL THEN sf.revenue_form END,
                 'uk', uk.link_method,
                 'uk_fin', CASE WHEN ukf.company_number IS NOT NULL THEN 'uk_accounts_ixbrl' END,
                 'gleif', gl.link_method,
                 'gleif_rr', CASE WHEN glp.lei IS NOT NULL THEN 'gleif_rr_2.1' END,
                 'india_cin', cin.link_method,
+                'india_mca', CASE WHEN inc.cin IS NOT NULL THEN 'kb.in_company' END,
                 'usaspending', usa.link_method,
                 'usaspending_sub', CASE WHEN usasub.sub_obligated IS NOT NULL THEN 'parent_uei_phone' END,
                 'hiring', hir.ats,
@@ -348,6 +398,7 @@ def refresh_company_profile(conn) -> dict[str, int]:
         LEFT JOIN kb.gleif_company gp_d ON gp_d.lei = glp.direct_parent_lei
         LEFT JOIN kb.gleif_company gp_u ON gp_u.lei = glp.ultimate_parent_lei
         LEFT JOIN cin_link cin USING (domain)
+        LEFT JOIN kb.in_company inc ON inc.cin = cin.cin
         LEFT JOIN legal_ents le USING (domain)
         LEFT JOIN tech_agg ta USING (domain)
         LEFT JOIN br_agg bra USING (domain)
@@ -394,6 +445,11 @@ def refresh_company_profile(conn) -> dict[str, int]:
                count(*) FILTER (WHERE gleif_lei IS NOT NULL),
                count(*) FILTER (WHERE ultimate_parent_lei IS NOT NULL),
                count(*) FILTER (WHERE india_cin IS NOT NULL),
+               count(*) FILTER (
+                   WHERE in_status IS NOT NULL
+                      OR in_registered_at IS NOT NULL
+                      OR in_paidup_capital IS NOT NULL
+               ),
                count(*) FILTER (WHERE annual_revenue IS NOT NULL),
                count(*) FILTER (WHERE uk_net_assets IS NOT NULL),
                count(*) FILTER (WHERE usaspending_obligated IS NOT NULL),
@@ -410,11 +466,12 @@ def refresh_company_profile(conn) -> dict[str, int]:
         "gleif_linked": row[5],
         "gleif_with_ultimate_parent": row[6],
         "india_cin_linked": row[7],
-        "sec_revenue": row[8],
-        "uk_net_assets": row[9],
-        "usaspending": row[10],
-        "usaspending_subsidiary": row[11],
-        "verified_tools": row[12],
+        "india_mca_joined": row[8],
+        "sec_revenue": row[9],
+        "uk_net_assets": row[10],
+        "usaspending": row[11],
+        "usaspending_subsidiary": row[12],
+        "verified_tools": row[13],
         "seconds": round(time.monotonic() - t0, 1),
     }
 

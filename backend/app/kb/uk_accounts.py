@@ -24,6 +24,22 @@ COLUMNS = (
 )
 
 
+FINANCIALS_SCHEMA_SQL = """
+    CREATE TABLE IF NOT EXISTS kb.uk_financials (
+        company_number text PRIMARY KEY,
+        period_end date,
+        currency text,
+        turnover double precision,
+        net_assets double precision,
+        cash double precision,
+        employees integer,
+        accounts_type text,
+        audited boolean,
+        dormant boolean,
+        source_file text,
+        loaded_at timestamptz NOT NULL DEFAULT now()
+    )"""
+
 def _clean_num(text: str, scale: str | None, sign: str | None, allow_neg_scale: bool = True) -> float | None:
     raw = re.sub(r"[£$€,\s]", "", (text or "").strip())
     if not raw or raw in {"-", "—", "nil"}:
@@ -251,21 +267,7 @@ def load(paths: list[Path], dsn: str | None = None,
     with psycopg.connect(dsn or kb_dsn()) as conn:
         with conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS kb.uk_financials (
-                    company_number text PRIMARY KEY,
-                    period_end date,
-                    currency text,
-                    turnover double precision,
-                    net_assets double precision,
-                    cash double precision,
-                    employees integer,
-                    accounts_type text,
-                    audited boolean,
-                    dormant boolean,
-                    source_file text,
-                    loaded_at timestamptz NOT NULL DEFAULT now()
-                )""")
+            cur.execute(FINANCIALS_SCHEMA_SQL)
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS uk_financials_net_assets_idx "
                 "ON kb.uk_financials (net_assets DESC NULLS LAST)"

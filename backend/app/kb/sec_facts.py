@@ -88,6 +88,18 @@ LATEST_COLUMNS = (
 )
 
 
+LATEST_TABLE_SQL = """
+    CREATE TABLE kb.{name} (
+        cik integer PRIMARY KEY, entity_name text,
+        annual_revenue double precision, prior_annual_revenue double precision,
+        revenue_yoy_pct real, revenue_form text, revenue_fy integer,
+        revenue_end date, revenue_filed date, revenue_currency text,
+        net_income double precision, operating_income double precision,
+        rd_expense double precision, assets double precision, cash double precision,
+        equity double precision, debt double precision, employees integer,
+        balance_form text, balance_end date, audited boolean NOT NULL
+    )"""
+
 def _parse_date(raw: object) -> date | None:
     if not raw or not isinstance(raw, str):
         return None
@@ -323,17 +335,7 @@ def load(zip_path: Path, dsn: str | None = None,
                     fy integer, fp text, start_date date, end_date date NOT NULL,
                     filed date, accn text, unit text, val double precision NOT NULL
                 )""")
-            cur.execute("""
-                CREATE TABLE kb.sec_financial_latest_load (
-                    cik integer PRIMARY KEY, entity_name text,
-                    annual_revenue double precision, prior_annual_revenue double precision,
-                    revenue_yoy_pct real, revenue_form text, revenue_fy integer,
-                    revenue_end date, revenue_filed date, revenue_currency text,
-                    net_income double precision, operating_income double precision,
-                    rd_expense double precision, assets double precision, cash double precision,
-                    equity double precision, debt double precision, employees integer,
-                    balance_form text, balance_end date, audited boolean NOT NULL
-                )""")
+            cur.execute(LATEST_TABLE_SQL.format(name="sec_financial_latest_load"))
 
             batch_latest: list[tuple] = []
             with cur.copy(

@@ -32,6 +32,16 @@ NEEDED_COLS = (
 )
 
 
+RECIPIENT_TABLE_SQL = """
+    CREATE TABLE kb.{name} (
+        recipient_uei text PRIMARY KEY, recipient_name text NOT NULL, name_key text,
+        parent_uei text, parent_name text, country text, state text, city text,
+        postal_code text, phone text, total_obligated double precision NOT NULL,
+        award_count integer NOT NULL, latest_action_date date,
+        agencies text[], naics_codes text[], domain text, link_method text,
+        candidate_domain text, candidate_method text
+    )"""
+
 def _norm_phone(raw: str) -> str:
     digits = re.sub(r"\D", "", raw or "")
     return digits[-10:] if len(digits) >= 10 else ""
@@ -228,15 +238,7 @@ def load(zip_path: Path, dsn: str | None = None,
         with conn.cursor() as cur:
             cur.execute(SCHEMA_SQL)
             cur.execute("DROP TABLE IF EXISTS kb.usaspending_recipient_load")
-            cur.execute("""
-                CREATE TABLE kb.usaspending_recipient_load (
-                    recipient_uei text PRIMARY KEY, recipient_name text NOT NULL, name_key text,
-                    parent_uei text, parent_name text, country text, state text, city text,
-                    postal_code text, phone text, total_obligated double precision NOT NULL,
-                    award_count integer NOT NULL, latest_action_date date,
-                    agencies text[], naics_codes text[], domain text, link_method text,
-                    candidate_domain text, candidate_method text
-                )""")
+            cur.execute(RECIPIENT_TABLE_SQL.format(name="usaspending_recipient_load"))
             with cur.copy(
                 f"COPY kb.usaspending_recipient_load ({', '.join(COLUMNS)}) FROM STDIN"
             ) as copy:

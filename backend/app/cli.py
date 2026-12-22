@@ -642,6 +642,106 @@ def kb_load_people(refresh: bool, sec_officers: bool = False, limit: int = 550,
         print(f"Loaded {u:,} UK Companies House officer rows into kb.company_person.")
 
 
+def kb_link_india_cin(sample: int = 20) -> None:
+    import time
+
+    import psycopg
+
+    from app.kb import register_link
+    from app.kb.pdl import kb_dsn
+
+    t0 = time.monotonic()
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        res = register_link.link_india_cin_from_pages(conn, sample_n=sample)
+    print(
+        f"India CIN linking finished in {time.monotonic() - t0:.1f}s: "
+        f"found={res['cins_found_valid']:,}, saved={res['saved']:,}, "
+        f"pruned={res['pruned_invalid_existing']:,}, cohort={res['cohort']}, "
+        f"rejected={res['rejected']}",
+        flush=True,
+    )
+    if res["sample"]:
+        print(f"Sample {len(res['sample'])} India CIN links:")
+        for row in res["sample"]:
+            print(f"  {row['domain']} | {row['cin']} | {row['source_url']} | {row['evidence']}")
+
+
+def kb_extract_reg_links(sample: int) -> None:
+    import time
+
+    import psycopg
+
+    from app.kb import register_link
+    from app.kb.pdl import kb_dsn
+
+    t0 = time.monotonic()
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        res = register_link.link_from_crawled_pages(conn, sample_n=200)
+        rows = conn.execute(
+            """SELECT l.domain, l.registry, l.reg_id,
+                      coalesce(u.name, s.name, l.evidence), l.source_url
+               FROM kb.domain_register_link l
+               LEFT JOIN kb.uk_company u ON l.registry = 'uk_company' AND u.company_number = l.reg_id
+               LEFT JOIN kb.sec_company s ON l.registry = 'sec_cik' AND s.cik = l.reg_id::bigint
+               WHERE l.source = 'site_footer'
+               ORDER BY md5(l.domain || ':' || l.reg_id)
+               LIMIT %s""",
+            (sample,),
+        ).fetchall()
+    print(f"Site-footer register extraction in {time.monotonic() - t0:.1f}s: {res['counts']}")
+    for dom, reg_name, rid, rname, url in rows:
+        print(f"  {dom} | {reg_name} | {rid} | {rname} | {url}")
+
+
+def kb_gemma_profiles(
+    limit: int,
+    models: str,
+    include_claude: bool,
+    stop_ist: str | None,
+    groq_models: str | None = None,
+    shard: str | None = None,
+) -> None:
+    import psycopg
+
+    from app.kb import gemma_profile
+    from app.kb.pdl import kb_dsn
+
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    groq_list = None if groq_models is None else [m.strip() for m in groq_models.split(",") if m.strip()]
+    shard_idx, shard_total = None, 1
+    if shard:
+        i_s, n_s = shard.split("/", 1)
+        shard_idx, shard_total = int(i_s), int(n_s)
+        if not (0 <= shard_idx < shard_total):
+            raise ValueError(f"invalid --shard {shard!r}: expected 0 <= idx < total")
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        stats = gemma_profile.run_gemma_profiles(
+            conn,
+            limit=limit,
+            models=model_list,
+            skip_claude=not include_claude,
+            stop_ist=stop_ist,
+            groq_models=groq_list,
+            shard_idx=shard_idx,
+            shard_total=shard_total,
+        )
+    print(f"Gemma profile batch: {stats}")
+
+
+def kb_gemma_bench(limit: int, seed: int, out: str | None, no_embed: bool) -> None:
+    import psycopg
+
+    from app.kb import gemma_profile
+    from app.kb.pdl import kb_dsn
+
+    with psycopg.connect(kb_dsn(), autocommit=True) as conn:
+        stats, report = gemma_profile.run_benchmark(
+            conn, limit=limit, seed=seed, out_path=out, use_embeddings=not no_embed,
+        )
+    print(f"Gemma benchmark stats: {stats}")
+    print(report[:2500])
+
+
 def kb_link_registers(refresh: bool) -> None:
     import time
     from pathlib import Path
@@ -688,7 +788,7 @@ def kb_link_sec(refresh: bool) -> None:
     )
 
 
-def kb_load_hiring() -> None:
+def kb_load_hiring(ats_only: bool = False, pages_only: bool = False) -> None:
     import time
 
     import psycopg
@@ -700,8 +800,22 @@ def kb_load_hiring() -> None:
     settings = get_settings()
     t0 = time.monotonic()
     with psycopg.connect(kb_dsn(), autocommit=True) as conn:
-        boards, saved = hiring.load_from_company_pages(conn, user_agent=settings.user_agent)
-    print(f"ATS hiring in {time.monotonic() - t0:.1f}s: boards_found={boards:,}, loaded={saved:,}")
+        found = updated = 0
+        if not pages_only:
+            found, updated = hiring.load_from_company_pages(conn, user_agent=settings.user_agent)
+        pg_stats = {} if ats_only else hiring.backfill_hiring_from_company_pages(conn)
+        cohort_pct = 0.0
+        if conn.execute("SELECT to_regclass('kb.depth_cohort')").fetchone()[0]:
+            tot, known = conn.execute(
+                "SELECT count(*), count(*) FILTER (WHERE h.hiring_status IN ('open_roles', 'no_open_roles')) "
+                "FROM kb.depth_cohort c LEFT JOIN kb.company_hiring h ON h.domain = c.domain"
+            ).fetchone()
+            cohort_pct = round(100.0 * known / tot, 2) if tot else 0.0
+    print(
+        f"Hiring sync finished in {time.monotonic() - t0:.1f}s: "
+        f"ats_boards={found:,} (fetched={updated:,}), pages={pg_stats}, cohort_known_pct={cohort_pct:.2f}%.",
+        flush=True,
+    )
 
 
 def kb_build_profile(snapshot: bool, bench: bool) -> None:
@@ -1496,11 +1610,29 @@ def main() -> None:
     p.add_argument("--sec-officers", action="store_true", help="also load SEC Form 4 executives & directors")
     p.add_argument("--limit", type=int, default=550, help="max SEC/UK entities per officer scan (default 550)")
     p.add_argument("--uk-officers", action="store_true", help="also load UK CH officers if API key set")
+    p = sub.add_parser("kb-link-india-cin", help="extract & validate India CIN across all crawled pages")
+    p.add_argument("--sample", type=int, default=20, help="sample CIN rows to print (default 20)")
+    p = sub.add_parser("kb-extract-reg-links", help="extract and validate UK/CIN/SEC numbers from site footers")
+    p.add_argument("--sample", type=int, default=20, help="random validated rows to print (default 20)")
+    p = sub.add_parser("kb-gemma-profiles", help="run Gemma 4 profile extraction on real companies")
+    p.add_argument("--limit", type=int, default=500, help="max companies per batch (default 500)")
+    p.add_argument("--models", default="gemma-4-26b-a4b-it,gemma-4-31b-it", help="comma-separated Gemma models")
+    p.add_argument("--include-claude", action="store_true", help="also run domains with multi-page Claude rows")
+    p.add_argument("--stop-ist", default=None, help="stop cleanly at HH:MM IST (e.g. 18:50)")
+    p.add_argument("--groq-models", default=None, help="comma-separated Groq models (empty string disables)")
+    p.add_argument("--shard", default=None, help="optional domain shard idx/total (e.g. 0/3) for multi-key runs")
+    p = sub.add_parser("kb-gemma-bench", help="benchmark Gemma 4 vs Sonnet on real profile pages")
+    p.add_argument("--limit", type=int, default=300, help="number of Sonnet rows to compare (default 300)")
+    p.add_argument("--seed", type=int, default=42, help="deterministic sampling seed (default 42)")
+    p.add_argument("--out", default=None, help="optional markdown report path")
+    p.add_argument("--no-embed", action="store_true", help="skip MiniLM semantic similarity scoring")
     p = sub.add_parser("kb-link-registers", help="two-signal link of UK CH, CIN, and GLEIF LEI to domains")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata LEI SPARQL")
     p = sub.add_parser("kb-link-sec", help="resolve domains/QIDs for all listed SEC issuers via Wikidata")
     p.add_argument("--refresh", action="store_true", help="ignore cached Wikidata SPARQL JSON")
-    p = sub.add_parser("kb-load-hiring", help="fetch ATS job-board department counts into kb.company_hiring")
+    p = sub.add_parser("kb-load-hiring", help="fetch ATS job boards and analyze careers pages")
+    p.add_argument("--ats-only", action="store_true", help="only fetch public ATS boards")
+    p.add_argument("--pages-only", action="store_true", help="only parse crawled careers/job pages")
     p = sub.add_parser("kb-build-profile", help="rebuild provenance Golden Record kb.company_profile")
     p.add_argument("--no-snapshot", action="store_true", help="skip recording kb.company_signal_history")
     p.add_argument("--no-bench", action="store_true", help="skip real-query latency benchmark")
@@ -1580,12 +1712,22 @@ def main() -> None:
         return kb_load_mca(args.file, args.force)
     if args.cmd == "kb-load-people":
         return kb_load_people(args.refresh, args.sec_officers, args.limit, args.uk_officers)
+    if args.cmd == "kb-link-india-cin":
+        return kb_link_india_cin(args.sample)
+    if args.cmd == "kb-extract-reg-links":
+        return kb_extract_reg_links(args.sample)
+    if args.cmd == "kb-gemma-profiles":
+        return kb_gemma_profiles(
+            args.limit, args.models, args.include_claude, args.stop_ist, args.groq_models, args.shard
+        )
+    if args.cmd == "kb-gemma-bench":
+        return kb_gemma_bench(args.limit, args.seed, args.out, args.no_embed)
     if args.cmd == "kb-link-registers":
         return kb_link_registers(args.refresh)
     if args.cmd == "kb-link-sec":
         return kb_link_sec(args.refresh)
     if args.cmd == "kb-load-hiring":
-        return kb_load_hiring()
+        return kb_load_hiring(args.ats_only, args.pages_only)
     if args.cmd == "kb-build-profile":
         return kb_build_profile(not args.no_snapshot, not args.no_bench)
     if args.cmd == "kb-load-gleif-parents":
