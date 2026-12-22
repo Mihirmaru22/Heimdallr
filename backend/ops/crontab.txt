@@ -1,0 +1,4 @@
+CRON_TZ=Asia/Kolkata
+@reboot sleep 30 && /home/mihir/start_webdata_infra.sh >> /home/mihir/infra_boot.log 2>&1 && /home/mihir/brahman_supervisor.sh
+*/15 * * * * /home/mihir/brahman_supervisor.sh
+15 12 * * * /home/mihir/brahman_daily_report.sh
